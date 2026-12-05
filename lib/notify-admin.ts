@@ -35,7 +35,9 @@ async function sendViaWebhook(subject: string, body: string): Promise<AlertResul
   const url = process.env.ADMIN_WEBHOOK_URL;
   if (!url) return { sent: false, error: "webhook-unconfigured" };
 
-  const content = `*${subject}*\n${body}`;
+  // Discord는 content 2000자 초과 시 400으로 거부 → 통째로 유실됨(70계정 오류 목록 2033자로 24일간 알림 미도달). 잘라서 보냄.
+  const full = `*${subject}*\n${body}`;
+  const content = full.length > 1900 ? `${full.slice(0, 1900)}\n…(${full.length - 1900}자 생략)` : full;
   // Slack은 { text }, Discord는 { content } 를 읽습니다. 둘 다 넣어 호환.
   const res = await fetch(url, {
     method: "POST",
