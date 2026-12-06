@@ -428,8 +428,8 @@ async function reparseMissedPosts(db: any, FieldValue: any, openai: OpenAI, sinc
   const tally: Record<string, number> = {};
   const found: string[] = [];
 
-  for (let i = 0; i < batch.length; i += 8) {
-    const chunk = batch.slice(i, i + 8);
+  for (let i = 0; i < batch.length; i += 12) {
+    const chunk = batch.slice(i, i + 12);
     const parsed = await Promise.all(
       chunk.map((d: any) => extractEventFromPost(openai, d.data(), d.data().sourceAccountName))
     );
@@ -512,7 +512,8 @@ export async function GET(req: Request) {
     // 재추출 모드: GET /api/cron/fetch-sns?reparse=1&since=2026-10-01&limit=40 (remaining이 0이 될 때까지 반복 호출)
     if (searchParams.get("reparse") === "1") {
       const since = new Date(searchParams.get("since") || "2026-10-01");
-      const limit = Math.min(Number(searchParams.get("limit")) || 40, 80);
+      // 호출마다 events·raw_posts 전체를 읽으므로(약 2천 읽기) 한 번에 많이 처리해 호출 수를 줄임
+      const limit = Math.min(Number(searchParams.get("limit")) || 40, 250);
       return NextResponse.json({ success: true, mode: "reparse", ...(await reparseMissedPosts(db, FieldValue, openai, since, limit)) });
     }
 
