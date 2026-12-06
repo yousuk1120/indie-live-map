@@ -5,6 +5,10 @@ import { persistPosterImage } from "@/lib/poster";
 import { alertApiError } from "@/lib/notify-admin";
 
 export async function GET() {
+  // 로컬(next dev) 전용. 배포본에선 인증 없이 누구나 호출해 Apify 비용이 나가므로 막음
+  if (process.env.NODE_ENV === "production") {
+    return new NextResponse("Not found", { status: 404 });
+  }
   try {
     const snapshot = await getDocs(collection(db, "events"));
     const events = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));

@@ -1,11 +1,33 @@
 import { NextResponse } from "next/server";
 
+// 실제 DB(2026-12-06 조회)의 포스터 주소: Vercel Blob 598건 + 인스타 CDN 4건. 저장 경로(lib/poster.ts)의 Firebase Storage 포함
+const ALLOWED_HOST_SUFFIXES = [
+  "cdninstagram.com",
+  "fbcdn.net",
+  "firebasestorage.googleapis.com",
+  "storage.googleapis.com",
+];
+
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const url = searchParams.get("url");
 
   if (!url) {
     return new NextResponse("Missing url parameter", { status: 400 });
+  }
+
+  // 아무 주소나 대신 가져오는 오픈 프록시·토큰 유출을 막기 위해 https + 허용 도메인만 통과
+  let host: string;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") throw new Error("protocol");
+    host = parsed.hostname;
+  } catch {
+    return new NextResponse("Invalid url", { status: 400 });
+  }
+  const isBlob = host.endsWith(".blob.vercel-storage.com");
+  if (!isBlob && !ALLOWED_HOST_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`))) {
+    return new NextResponse("Host not allowed", { status: 403 });
   }
 
   try {
@@ -16,7 +38,7 @@ export async function GET(request: Request) {
     };
 
     // 기존 비공개(private)로 저장된 Vercel Blob 포스터 호환을 위해 헤더 추가
-    if (url.includes("blob.vercel-storage.com") && process.env.BLOB_READ_WRITE_TOKEN) {
+    if (isBlob && process.env.BLOB_READ_WRITE_TOKEN) {
       fetchHeaders["Authorization"] = `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`;
     }
 
@@ -29,6 +51,10 @@ export async function GET(request: Request) {
     }
 
     const contentType = response.headers.get("content-type") || "image/jpeg";
+    // 이미지 외(HTML 등)를 우리 도메인으로 서빙하면 XSS 통로가 됨. SVG도 스크립트를 품을 수 있어 제외
+    if (!contentType.startsWith("image/") || contentType.includes("svg")) {
+      return new NextResponse("Not an image", { status: 415 });
+    }
     const arrayBuffer = await response.arrayBuffer();
 
     return new NextResponse(arrayBuffer, {

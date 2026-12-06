@@ -1053,7 +1053,7 @@ function SourcesTab() {
                       {req.artistName || req.accountName || "(이름 없음)"}
                       {req.accountName ? <span className="text-[var(--muted)] font-normal"> · @{req.accountName}</span> : null}
                     </p>
-                    {req.instagramUrl ? (
+                    {/^https?:\/\//i.test(req.instagramUrl ?? "") ? (
                       <a href={req.instagramUrl} target="_blank" rel="noreferrer" className="text-[11px] text-[var(--muted)] underline truncate block">
                         {req.instagramUrl}
                       </a>
