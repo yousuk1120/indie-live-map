@@ -145,6 +145,30 @@ export function areSimilarTitles(a: string, b: string): boolean {
   return false;
 }
 
+// 제목 글자 2-gram 겹침 비율(Dice, 0~1). 연도·회차 토큰은 뺀 핵심 제목으로 비교.
+// 같은 날·같은 공연장 후보에만 쓰는 느슨한 비교입니다(isSameConcert 참고).
+export function titleBigramSimilarity(a: string, b: string): number {
+  const grams = (s: string) => {
+    const n = festivalTitleCore(s);
+    const out: string[] = [];
+    for (let i = 0; i < n.length - 1; i++) out.push(n.slice(i, i + 2));
+    return out;
+  };
+  const ga = grams(a);
+  const pool = grams(b);
+  const total = ga.length + pool.length;
+  if (!ga.length || !pool.length) return 0;
+  let hit = 0;
+  for (const g of ga) {
+    const k = pool.indexOf(g);
+    if (k >= 0) {
+      hit++;
+      pool.splice(k, 1);
+    }
+  }
+  return (2 * hit) / total;
+}
+
 export function hasKorean(value?: string): boolean {
   return /[가-힣]/.test(value || "");
 }
@@ -195,6 +219,16 @@ export function venuesShareToken(a?: string, b?: string): boolean {
     String(v || "").split(/\s*\/\s*/).map((t) => normalizeVenueKey(t)).filter(Boolean);
   const setB = new Set(tokens(b));
   return tokens(a).some((t) => setB.has(t));
+}
+
+// 공연장 느슨한 일치 — 토큰 일치 외에 표기 차이("Hukez (후케즈)" / "후케즈" / "문래동 후케즈")를
+// 포함 관계(짧은 쪽 3글자 이상)로 허용합니다. 같은 날짜 조건과 함께만 쓰세요.
+export function venuesLooselyMatch(a?: string, b?: string): boolean {
+  if (venuesShareToken(a, b)) return true;
+  const ka = normalizeVenueKey(a);
+  const kb = normalizeVenueKey(b);
+  const [short, long] = ka.length <= kb.length ? [ka, kb] : [kb, ka];
+  return short.length >= 3 && long.includes(short);
 }
 
 // ─── 날짜 범위 ───
@@ -281,6 +315,15 @@ export function isSameConcert(a: ConcertRecord, b: ConcertRecord): boolean {
   const identicalMultiDayRange =
     !!ra.start && ra.start === rb.start && ra.end === rb.end && ra.end > ra.start;
   if (identicalMultiDayRange && venuesShareToken(a.venueName, b.venueName)) return true;
+
+  // 같은 시작일 + 같은 공연장인데 제목 표기만 다른 경우("세진 앨범 발매 기념 단독 콘서트 'Episode'" vs "세진 Episode",
+  // "GALAXY EXPRESS 20TH ANNIVERSARY LIVE" vs "갤럭시 익스프레스 결성 20주년 기념 단독공연").
+  // 한 공연장에서 같은 날 다른 공연도 열리므로(클럽 FF 등) 제목이 꽤 비슷하거나(2-gram 40%↑)
+  // 출연진이 1팀 이상 겹칠 때만 같은 공연으로 봅니다. 실데이터 16쌍 중 이 기준으로 5쌍(전부 실제 중복)만 묶임.
+  if (
+    !!ra.start && ra.start === rb.start && venuesLooselyMatch(a.venueName, b.venueName) &&
+    (titleBigramSimilarity(a.title || "", b.title || "") >= 0.4 || lineupCommonCount(a.artistNames, b.artistNames) >= 1)
+  ) return true;
 
   // 아래 라인업 기반 판정은 날짜가 실제로 겹칠 때만 적용합니다.
   if (!overlap) return false;
