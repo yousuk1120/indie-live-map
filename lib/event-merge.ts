@@ -244,8 +244,8 @@ export function getDateRange(ev: Pick<ConcertRecord, "date" | "endDate">): { sta
 // 같은 장소에서 며칠 간격으로 열리는 "쇼케이스/정기공연 밤"이 하나로 잘못 합쳐지는 걸 막습니다.
 export function looksLikeFestival(ev: Pick<ConcertRecord, "title" | "date" | "endDate" | "dayLineups">): boolean {
   if (/페스티벌|페스타|festival|\bfest\b|뮤직페|락페/i.test(ev.title || "")) return true;
-  const r = getDateRange(ev);
-  if (r.start && r.end > r.start) return true; // 멀티데이 기간을 자체 보유
+  // 자체 멀티데이 기간은 신호로 쓰지 않음: 이틀 공연이 한 번 기간으로 잘못 합쳐지면 그 기간이 다시
+  // "페스티벌 신호"가 되어 다음 회차까지 계속 빨아들였음(크라잉넛 12/22~25, 하나야 11/19~12/19).
   if ((ev.dayLineups || []).length > 0) return true; // 날짜별 라인업 보유
   return false;
 }
@@ -311,13 +311,11 @@ export function isSameConcert(a: ConcertRecord, b: ConcertRecord): boolean {
   //  - 날짜가 겹치지 않아도, 장소가 호환되고 날짜가 인접(±3일)하면 멀티데이 페스티벌이
   //    "9/5", "9/6"처럼 날짜별로 따로 수집된 경우로 보고 하나의 기간으로 병합합니다.
   //    단, 같은 장소에서 며칠 간격으로 열리는 "쇼케이스 밤"(제비다방처럼 매번 다른
-  //    단일 아티스트, 같은 제목)이 오병합되지 않도록 — 비겹침 범위 병합은 '페스티벌 신호'
-  //    또는 '라인업 공유(1팀 이상)'가 있을 때만 허용합니다.
+  //    단일 아티스트, 같은 제목)이 오병합되지 않도록 — 비겹침 범위 병합은 '페스티벌 신호'가 있을 때만 허용합니다.
   if (sameTitle && overlap) return true;
-  if (sameTitle && venueCompatible && dateRangeGapDays(a, b) <= 3) {
-    const festivalSignal = looksLikeFestival(a) || looksLikeFestival(b);
-    const lineupShared = lineupCommonCount(a.artistNames, b.artistNames) >= 1;
-    if (festivalSignal || lineupShared) return true;
+  // (같은 아티스트의 이틀 공연·투어는 라인업이 겹쳐도 회차별 별도 공연이므로 페스티벌 신호가 있을 때만)
+  if (sameTitle && venueCompatible && dateRangeGapDays(a, b) <= 3 && (looksLikeFestival(a) || looksLikeFestival(b))) {
+    return true;
   }
 
   // 같은 공연장 + 완전히 동일한 멀티데이 기간이면 같은 페스티벌로 봅니다.

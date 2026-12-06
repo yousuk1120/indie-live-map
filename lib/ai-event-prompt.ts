@@ -13,6 +13,8 @@ export type ParsedEventInfo = {
   price: string;
   ticketOpenAt: string; // 티켓 예매 오픈 일시 "YYYY-MM-DD HH:mm"
   dayLineups: Array<{ date: string; artists: string }>;
+  // 같은 공연을 서로 다른 날짜에 여러 번 하는 경우(이틀 공연·지역 투어) 회차별 일정. 2개 이상이면 회차마다 따로 등록합니다.
+  performances: Array<{ date: string; time: string; venueName: string }>;
   // 이 게시물의 대표 이미지가 실제 공연 포스터인가? (티켓정보/타임테이블/단일 아티스트 안내카드 등이면 false)
   // false면 그 이미지를 포스터로 쓰지 않습니다(잘못된 포스터 방지). 확신 없으면 true(기본).
   imageIsPoster: boolean;
@@ -30,6 +32,7 @@ export const EMPTY_PARSED_EVENT: ParsedEventInfo = {
   price: "",
   ticketOpenAt: "",
   dayLineups: [],
+  performances: [],
   imageIsPoster: true,
 };
 
@@ -47,6 +50,15 @@ export function sanitizeParsedEvent(raw: unknown): ParsedEventInfo {
         .filter((d) => d.date && d.artists)
     : [];
 
+  const performances = Array.isArray(r.performances)
+    ? r.performances
+        .map((p) => {
+          const x = (p && typeof p === "object" ? p : {}) as Record<string, unknown>;
+          return { date: str(x.date), time: str(x.time), venueName: str(x.venueName) };
+        })
+        .filter((p) => p.date)
+    : [];
+
   return {
     chosenIndex: typeof r.chosenIndex === "number" ? r.chosenIndex : -1,
     title: str(r.title),
@@ -59,9 +71,37 @@ export function sanitizeParsedEvent(raw: unknown): ParsedEventInfo {
     price: str(r.price),
     ticketOpenAt: str(r.ticketOpenAt),
     dayLineups,
+    performances,
     // 명시적으로 false일 때만 false. 누락/불확실이면 true(포스터 손실 방지).
     imageIsPoster: r.imageIsPoster === false ? false : true,
   };
+}
+
+// 캡션에 "17일(토)", "12.19(SAT)"처럼 날짜 옆 요일이 있는데 추출한 날짜의 요일과 다르면 true.
+// 월 없이 "17일(토)"만 있는 지난 공연이 "가장 가까운 미래 날짜" 규칙 때문에 엉뚱한 달로 옮겨지는 오추출을 막습니다
+// (10/17(토) 공연 → 12/17(목)). 같은 날짜 표기가 하나라도 요일이 맞으면 false.
+const WEEKDAYS: Record<string, number> = { 일: 0, 월: 1, 화: 2, 수: 3, 목: 4, 금: 5, 토: 6, sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+export function dateContradictsWeekday(caption: string, date: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date || "");
+  if (!m) return false;
+  const [month, day] = [Number(m[2]), Number(m[3])];
+  const actual = new Date(Date.UTC(Number(m[1]), month - 1, day)).getUTCDay();
+  const re = /(?:(\d{1,2})\s*[월./-]\s*)?(\d{1,2})\s*일?\s*[(（]\s*(월|화|수|목|금|토|일|sun|mon|tue|wed|thu|fri|sat)/gi;
+  let seen = false;
+  for (const x of (caption || "").normalize("NFKC").matchAll(re)) {
+    if (Number(x[2]) !== day || (x[1] && Number(x[1]) !== month)) continue;
+    if (WEEKDAYS[x[3].toLowerCase()] === actual) return false;
+    seen = true;
+  }
+  return seen;
+}
+
+// 추출한 날짜의 '일' 숫자가 캡션 어디에도 없으면 true — 날짜 없는 글에서 AI가 날짜를 지어낸 경우(MYY 1/1 등).
+// 장식용 유니코드 숫자(𝟭𝟮.𝟯𝟭)는 NFKC로 일반 숫자로 바꿔 비교합니다.
+export function captionLacksDay(caption: string, date: string): boolean {
+  const m = /^\d{4}-\d{2}-(\d{2})$/.exec(date || "");
+  if (!m) return false;
+  return !new RegExp(`(?<!\\d)0?${Number(m[1])}(?!\\d)`).test((caption || "").normalize("NFKC"));
 }
 
 export function buildEventExtractionPrompt(postsText: string, accountName?: string): string {
@@ -84,6 +124,7 @@ export function buildEventExtractionPrompt(postsText: string, accountName?: stri
 - 공연장의 월간/주간 "편성표"처럼 서로 다른 여러 공연을 나열만 한 게시물 (단, 하나의 페스티벌 라인업 공개는 추출 대상입니다!)
 - "매주 일요일", "Every Sunday" 등 특정 날짜가 없는 정기 반복 이벤트
 - 온라인 스트리밍 공연
+- 출연자·참가팀 모집, 오디션, 경연 참가 신청 공고 (예: "○○ 경연 2027 시즌 출연자 모집") — 모집기간·시즌 기간은 공연 날짜가 아닙니다.
 - ★ 해외(대한민국이 아닌 국가)에서 열리는 공연·페스티벌 — 일본/미국/유럽/대만/태국 등 해외 개최가 명확하면 절대 고르지 마세요. (도쿄, 오사카, Tokyo, Japan, US tour, World tour 등). 국내 개최가 확실한 것만 수집합니다.
 - 모든 게시물이 위에 해당하면 chosenIndex를 -1로 두고 나머지 필드는 비우세요.
 
@@ -110,8 +151,14 @@ export function buildEventExtractionPrompt(postsText: string, accountName?: stri
 - title은 사전 공연의 이름 그대로 두세요(메인 페스티벌 이름으로 바꾸지 마세요).
 
 [멀티데이 페스티벌 규칙]
-- "8월 14일~16일"처럼 여러 날 진행되면 date에 시작일, endDate에 종료일을 넣으세요.
-- 하루짜리 공연이면 endDate는 "" 입니다.
+- endDate는 **하나의 행사가 며칠 동안 이어서** 열릴 때만 씁니다(페스티벌처럼 "8월 14일~16일"). 그때 date에 시작일, endDate에 종료일.
+- 하루짜리 공연이면 endDate는 "" 입니다. "COUNTDOWN 2026-2027", "2027 시즌"처럼 제목의 연도 표기는 기간이 아닙니다 — 실제 공연일만 쓰세요.
+
+[회차 공연(performances) 규칙 — 매우 중요]
+- 같은 공연을 **서로 다른 날짜에 따로** 하는 경우(예: "12/19(토) 7PM, 12/20(일) 5PM" 이틀 공연, 도시별 투어 "대구 12/11, 부산 12/12, 서울 12/20")는
+  멀티데이 기간이 아닙니다. endDate를 비우고 **performances에 회차마다 {date, time, venueName}**을 넣으세요(지난 회차 포함, 본문에 적힌 그대로).
+- 이때 date/time/venueName에는 첫 회차 값을 넣으세요. dayLineups는 비우세요.
+- 회차가 하나뿐이거나 페스티벌이면 performances는 빈 배열 [].
 - 본문에 날짜별 라인업이 구분되어 있으면 dayLineups에 날짜별로 넣으세요. 구분이 없으면 빈 배열 [].
 - 같은 아티스트를 여러 날에 중복해서 넣지 마세요. 각 아티스트는 실제 출연하는 그 날짜에만.
 
@@ -157,6 +204,7 @@ ${postsText}
   "price": "티켓 가격 (예: \\"예매 30,000원, 현매 35,000원\\", 없으면 \\"\\")",
   "ticketOpenAt": "예매 오픈 일시 \\"YYYY-MM-DD HH:mm\\" (시각 없으면 \\"YYYY-MM-DD\\", 위 [티켓 예매 오픈 일시 규칙] 따름, 없으면 \\"\\")",
   "dayLineups": [{ "date": "YYYY-MM-DD", "artists": "그날 라인업, 쉼표 구분" }],
+  "performances": [{ "date": "YYYY-MM-DD", "time": "HH:mm 또는 \\"\\"", "venueName": "그 회차 공연장" }],
   "imageIsPoster": true 또는 false (대표 이미지가 실제 포스터면 true, 티켓정보/타임테이블/단일 아티스트 안내카드면 false, 애매하면 true)
 }
 
@@ -167,6 +215,9 @@ ${postsText}
 → 여러 공연 나열 편성표이므로 { "chosenIndex": -1, ... }
 
 [예시 3 — 예매 오픈] 캡션: "○○밴드 단독공연 '겨울밤' / 12월 20일(토) 저녁 7시 @클럽FF / 예매 오픈: 11/15(토) 오후 2시 / 인터파크"
-→ { "chosenIndex": 0, "title": "○○밴드 단독공연 '겨울밤'", "date": "2026-12-20", "endDate": "", "time": "19:00", "venueName": "클럽FF", "artistNames": "○○밴드", "ticketUrl": "인터파크", "price": "", "ticketOpenAt": "2026-11-15 14:00", "dayLineups": [] }
+→ { "chosenIndex": 0, "title": "○○밴드 단독공연 '겨울밤'", "date": "2026-12-20", "endDate": "", "time": "19:00", "venueName": "클럽FF", "artistNames": "○○밴드", "ticketUrl": "인터파크", "price": "", "ticketOpenAt": "2026-11-15 14:00", "dayLineups": [], "performances": [] }
+
+[예시 4 — 이틀 공연] 캡션: "○○ 단독 공연 〈겨울〉 공연 일시 12.19(토) 7PM / 12.20(일) 5PM 장소 롤링홀"
+→ { "chosenIndex": 0, "title": "○○ 단독 공연 〈겨울〉", "date": "2026-12-19", "endDate": "", "time": "19:00", "venueName": "롤링홀", "artistNames": "○○", "dayLineups": [], "performances": [{ "date": "2026-12-19", "time": "19:00", "venueName": "롤링홀" }, { "date": "2026-12-20", "time": "17:00", "venueName": "롤링홀" }] }
 `;
 }

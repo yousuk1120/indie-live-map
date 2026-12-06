@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import OpenAI from "openai";
-import { buildEventExtractionPrompt, sanitizeParsedEvent, type ParsedEventInfo } from "@/lib/ai-event-prompt";
+import { buildEventExtractionPrompt, captionLacksDay, dateContradictsWeekday, sanitizeParsedEvent, type ParsedEventInfo } from "@/lib/ai-event-prompt";
 import {
   type ConcertRecord,
   hasMinimumEventInfo,
@@ -9,6 +9,8 @@ import {
   normalizeDateString,
   normalizeVenueKey,
   extractDateRange,
+  getDateRange,
+  looksLikeFestival,
 } from "@/lib/event-merge";
 import { isNonOfficialFestivalPost, isPrequelTitle } from "@/lib/official-festivals";
 import { extractScheduleFromPoster } from "@/lib/poster-vision";
@@ -237,12 +239,32 @@ async function processParsedPost(
   src: SourceCtx,
   post: PostInput,
   rawPostId: string,
-  parsedInfo: ParsedEventInfo
+  parsedInfo: ParsedEventInfo,
+  notify = true
 ): Promise<PostResult> {
   const { accountName } = src;
   // 페스티벌 공식 계정 출처 → 공식 포스터/라인업 우선 + 잠금 (밴드 공지 덮어쓰기 방지)
   const isOfficialFestival = src.category === "페스티벌";
   const realPost = post;
+
+  // AI가 회차 공연("12월 24일, 25일")을 기간(endDate)으로 준 경우 보정: 페스티벌이 아닌 공연의 짧은 기간은 하루씩 회차로,
+  // 긴 기간(5일↑)은 모집기간·시즌 같은 오추출이라 수집하지 않음(에머겐자 1/1~2/28).
+  // ponytail: 5일↑ 장기 공연(뮤지컬 등)도 같이 걸러짐 — 인디 공연 위주라 감수, 필요하면 승인 큐로.
+  const span = getDateRange(parsedInfo);
+  if (parsedInfo.chosenIndex !== -1 && !parsedInfo.performances?.length && span.end > span.start && !looksLikeFestival(parsedInfo)) {
+    const days = Math.round((Date.parse(span.end) - Date.parse(span.start)) / 864e5);
+    if (days > 3) {
+      console.log(`[CRON][${accountName}] 페스티벌 아닌 ${days + 1}일 기간 → 오추출로 보고 수집 생략: "${parsedInfo.title}"`);
+      return { status: "skip", reason: "long non-festival range", title: parsedInfo.title };
+    }
+    const performances = Array.from({ length: days + 1 }, (_, i) => ({
+      date: new Date(Date.parse(span.start) + i * 864e5).toISOString().slice(0, 10),
+      time: parsedInfo.time,
+      venueName: parsedInfo.venueName,
+    }));
+    parsedInfo = { ...parsedInfo, endDate: "", performances };
+  }
+
   if (parsedInfo.chosenIndex === -1) {
     console.log(`[CRON][${accountName}] 공연 게시물 아님으로 판별 → 수집 생략`);
     return { status: "skip", reason: "not concert post" };
@@ -250,6 +272,27 @@ async function processParsedPost(
     // 최소 기준(제목+날짜) 미달 → 아예 수집하지 않음
     console.log(`[CRON][${accountName}] 정보 부족(제목/날짜 누락) → 수집 생략`);
     return { status: "skip", reason: "insufficient info" };
+  } else if ((parsedInfo.performances || []).length >= 2) {
+    // 회차 공연(이틀 공연·지역 투어)은 첫날~막날 "기간"이 아니라 회차마다 별도 공연으로 등록합니다.
+    // 지난 회차는 건너뛰고, 관심 아티스트 알림은 첫 회차에서만 보냅니다.
+    // ponytail: 회차마다 포스터를 따로 영구화함(중복 업로드) — 투어가 많아지면 한 번 올리고 URL 공유.
+    const today = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const runs = parsedInfo.performances.filter((p) => normalizeDateString(p.date) >= today);
+    if (!runs.length) return { status: "skip", reason: "past performances" };
+    const results: PostResult[] = [];
+    for (const [i, p] of runs.entries()) {
+      const one: ParsedEventInfo = {
+        ...parsedInfo,
+        date: p.date,
+        endDate: "",
+        time: p.time,
+        venueName: p.venueName || parsedInfo.venueName,
+        dayLineups: [],
+        performances: [],
+      };
+      results.push(await processParsedPost(db, FieldValue, openai, existingEvents, src, post, rawPostId, one, notify && i === 0));
+    }
+    return results.find((r) => r.status !== "skip") ?? results[0];
   } else {
 
     // 날짜 범위 복원: "8.14~16" 형태가 date에 들어온 경우 endDate 도출
@@ -286,6 +329,13 @@ async function processParsedPost(
     if (!isKoreanEvent(incoming as any)) {
       console.log(`[CRON][${accountName}] 해외 공연으로 판별 → 수집 생략: "${incoming.title}"`);
       return { status: "skip", reason: "overseas" };
+    }
+
+    // 날짜 오추출 차단: 캡션에 그 날짜(일) 숫자가 아예 없거나(AI가 지어냄),
+    // 캡션의 요일과 날짜의 요일이 다르면(대개 월 없는 지난 공연을 미래로 옮긴 것) 수집 생략
+    if (captionLacksDay(realPost.caption, incoming.date || "") || dateContradictsWeekday(realPost.caption, incoming.date || "")) {
+      console.log(`[CRON][${accountName}] 캡션에 근거 없는 날짜 → 수집 생략: "${incoming.title}" ${incoming.date}`);
+      return { status: "skip", reason: "date not supported by caption", title: incoming.title };
     }
 
     // 공식 전용 페스티벌(예: 블록파티)은 공식 계정 글에서만 수집합니다.
@@ -329,6 +379,13 @@ async function processParsedPost(
     // 같은 공연이 이미 등록되어 있으면 → 병합 업데이트 (페스티벌 라인업 추가/수정 자동 반영)
     const matched = existingEvents.find((ev) => isSameConcert(ev, incoming));
 
+    // 시작 시각이 캡션에도 기존 공연에도 없으면 포스터 이미지에서 읽어 채움 (시각이 이미지에만 있는 포스터가 많음).
+    // 여러 날 이어지는 행사는 날마다 시각이 달라 건너뜀.
+    if (!incoming.time && !matched?.time && !incoming.endDate && incoming.posterUrl) {
+      const fromPoster = await extractScheduleFromPoster(openai, incoming.posterUrl, incoming.title);
+      if (fromPoster.time && (!fromPoster.date || fromPoster.date === incoming.date)) incoming.time = fromPoster.time;
+    }
+
     if (matched && matched.id) {
       // 병합 전 라인업 스냅샷 — 새로 추가된 아티스트만 알림 대상으로 삼기 위함
       const beforeMerge = { artistNames: matched.artistNames, dayLineups: matched.dayLineups };
@@ -350,7 +407,7 @@ async function processParsedPost(
       }
       console.log(`[CRON][${accountName}] 🔄 기존 공연에 병합: "${merged.title}"`);
       // 기존 공연에 관심 아티스트가 라인업으로 새로 추가되면 그 아티스트만 알림 (실패해도 수집 유지)
-      await notifyMergedEventNewArtists(beforeMerge, merged, matched.id);
+      if (notify) await notifyMergedEventNewArtists(beforeMerge, merged, matched.id);
       return { status: "merged", title: merged.title };
     } else if (incoming.venueName) {
       // ✅ 완전한 정보(제목+날짜+장소) → events에 직접 등록 (자동 발행)
@@ -376,7 +433,7 @@ async function processParsedPost(
       existingEvents.push({ id: ref.id, ...payload });
       console.log(`[CRON][${accountName}] ✅ 자동 발행 완료: "${incoming.title}"`);
       // 좋아요(관심) 아티스트가 출연하면 구독자에게 새 공연 푸시 (실패해도 수집 흐름 유지)
-      await notifyNewEventFromRecord(incoming, ref.id);
+      if (notify) await notifyNewEventFromRecord(incoming, ref.id);
       return { status: "auto-published", title: incoming.title };
     } else {
       // ⏳ 제목+날짜는 있으나 장소 누락 → candidate_events로 (수동 승인 대기)
