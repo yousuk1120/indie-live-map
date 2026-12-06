@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import OpenAI from "openai";
-import { buildEventExtractionPrompt, sanitizeParsedEvent } from "@/lib/ai-event-prompt";
+import { buildEventExtractionPrompt, sanitizeParsedEvent, type ParsedEventInfo } from "@/lib/ai-event-prompt";
 import {
   type ConcertRecord,
   hasMinimumEventInfo,
@@ -210,6 +210,250 @@ async function autoAddRequestedSources(db: any, FieldValue: any): Promise<number
   return added;
 }
 
+type PostInput = { instaLink: string; caption: string; posterUrl: string };
+type SourceCtx = { accountId: string; accountName: string; category: string };
+type PostResult = { status: string; reason?: string; title?: string };
+
+// 게시물 1개만 AI로 판별합니다. (예전엔 새 게시물 여러 개 중 공연 1건만 골라
+// 나머지를 "본 글"로 저장해, 같은 계정의 다른 공연 공지가 영영 누락됐음 — 롤링홀 1월 공연 3건 등)
+async function extractEventFromPost(openai: OpenAI, post: PostInput, accountName: string): Promise<ParsedEventInfo> {
+  const aiRes = await openai.chat.completions.create({
+    model: "gpt-4o-mini",
+    messages: [{ role: "user", content: buildEventExtractionPrompt(`[게시물 0]\n- 캡션: ${post.caption}`, accountName) }],
+    response_format: { type: "json_object" },
+  });
+  return sanitizeParsedEvent(JSON.parse(aiRes.choices[0].message.content || "{}"));
+}
+
+// AI 판단 결과에 따라 분기:
+//   정보 부족 → 수집 안 함 / 기존 공연과 동일 → 병합 업데이트 / 완전 → 자동 발행 / 장소만 누락 → 승인 큐
+// existingEvents는 이 실행 동안 공유되며 새로 발행한 공연이 추가됩니다(같은 실행 안 중복 방지).
+async function processParsedPost(
+  db: any,
+  FieldValue: any,
+  openai: OpenAI,
+  existingEvents: ConcertRecord[],
+  src: SourceCtx,
+  post: PostInput,
+  rawPostId: string,
+  parsedInfo: ParsedEventInfo
+): Promise<PostResult> {
+  const { accountName } = src;
+  // 페스티벌 공식 계정 출처 → 공식 포스터/라인업 우선 + 잠금 (밴드 공지 덮어쓰기 방지)
+  const isOfficialFestival = src.category === "페스티벌";
+  const realPost = post;
+  if (parsedInfo.chosenIndex === -1) {
+    console.log(`[CRON][${accountName}] 공연 게시물 아님으로 판별 → 수집 생략`);
+    return { status: "skip", reason: "not concert post" };
+  } else if (!hasMinimumEventInfo(parsedInfo)) {
+    // 최소 기준(제목+날짜) 미달 → 아예 수집하지 않음
+    console.log(`[CRON][${accountName}] 정보 부족(제목/날짜 누락) → 수집 생략`);
+    return { status: "skip", reason: "insufficient info" };
+  } else {
+
+    // 날짜 범위 복원: "8.14~16" 형태가 date에 들어온 경우 endDate 도출
+    const range = extractDateRange(parsedInfo.date);
+    const incoming: ConcertRecord = {
+      title: parsedInfo.title,
+      date: range.start || normalizeDateString(parsedInfo.date),
+      endDate: normalizeDateString(parsedInfo.endDate) || range.end,
+      time: parsedInfo.time,
+      // 장소 정규화: 별칭 통일 + 쓰레기 값("지하" 등) 제거.
+      // 장소가 비고 공연장 계정이면 그 공연장으로 채움 (공연장 글은 대개 자기 공연장 공연)
+      venueName:
+        canonicalVenueName(parsedInfo.venueName) ||
+        (src.category === "공연장" ? venueForAccount(accountName) : ""),
+      artistNames: parsedInfo.artistNames,
+      sourceUrl: parsedInfo.ticketUrl,
+      instagramUrl: realPost.instaLink || "",
+      price: parsedInfo.price,
+      // 대표 이미지가 실제 포스터일 때만 사용 (티켓정보/타임테이블/안내카드면 비움 → 잘못된 포스터 방지).
+      // 포스터가 비어 있으면 단일 게시물에서 추가 스크랩 후 영구화 (포스터 없는 공연 방지)
+      posterUrl: parsedInfo.imageIsPoster === false
+        ? ""
+        : await persistPosterImage(
+            realPost.posterUrl || (await scrapePosterUrl(realPost.instaLink)) || ""
+          ),
+      ticketOpenAt: parsedInfo.ticketOpenAt || "",
+      dayLineups: parsedInfo.dayLineups.map((d) => ({
+        date: normalizeDateString(d.date),
+        artists: d.artists,
+      })).filter((d) => d.date),
+    };
+
+    // 해외 공연/페스티벌은 저장하지 않음 (국내 인디씬만 수집)
+    if (!isKoreanEvent(incoming as any)) {
+      console.log(`[CRON][${accountName}] 해외 공연으로 판별 → 수집 생략: "${incoming.title}"`);
+      return { status: "skip", reason: "overseas" };
+    }
+
+    // 공식 전용 페스티벌(예: 블록파티)은 공식 계정 글에서만 수집합니다.
+    // 밴드·공연장 계정이 "○○ 나가요/함께합니다"라며 올린 글은 같은 제목이어도 생략.
+    if (isNonOfficialFestivalPost(incoming.title, accountName)) {
+      console.log(`[CRON][${accountName}] 공식 계정 아님 → 공식 전용 페스티벌 수집 생략: "${incoming.title}"`);
+      return { status: "skip", reason: "non-official festival source", title: incoming.title };
+    }
+
+    // 프리퀄/사전공연(부스트업·프리쇼 등)이 본 행사(메인 페스티벌)의 날짜·장소를
+    // 그대로 빌려온 오추출 처리: 같은 날짜+장소의 기존 "본 행사" 이벤트가 있으면
+    // 캡션에서 뽑은 날짜를 신뢰하지 않고, 포스터 이미지를 실제로 확인해
+    // 프리퀄 자신의 진짜 날짜/장소를 복원합니다.
+    //   · 이미지에서 (본 행사와) 다른 날짜를 찾으면 → 그 날짜로 교체해 별도 공연으로 수집.
+    //   · 이미지로도 확정 못 하면 → 메인 일정을 도용한 가짜이므로 수집 생략.
+    // (진짜 프리퀄은 자기만의 날짜·장소를 가지므로 애초에 이 조건에 안 걸립니다.)
+    if (isPrequelTitle(incoming.title) && incoming.date && incoming.venueName) {
+      const stealsMainSchedule = existingEvents.some(
+        (ev) =>
+          !isPrequelTitle(ev.title) &&
+          normalizeDateString(ev.date) === incoming.date &&
+          !!normalizeVenueKey(ev.venueName) &&
+          normalizeVenueKey(ev.venueName) === normalizeVenueKey(incoming.venueName)
+      );
+      if (stealsMainSchedule) {
+        const stolenDate = incoming.date;
+        const poster = await extractScheduleFromPoster(openai, realPost.posterUrl || "", incoming.title);
+        if (poster.date && poster.date !== stolenDate) {
+          // 이미지에서 프리퀄 자신의 날짜 확인 → 그 날짜/장소로 교체 후 별도 공연으로 진행
+          incoming.date = poster.date;
+          incoming.endDate = poster.endDate && poster.endDate !== poster.date ? poster.endDate : "";
+          incoming.venueName = poster.venue ? canonicalVenueName(poster.venue) || poster.venue : "";
+          console.log(`[CRON][${accountName}] 🖼️ 프리퀄 날짜 이미지 복원: "${incoming.title}" → ${incoming.date} @${incoming.venueName || "장소미정"}`);
+        } else {
+          console.log(`[CRON][${accountName}] 프리퀄이 본 행사 일정 도용(이미지로도 확정 불가) → 수집 생략: "${incoming.title}"`);
+          return { status: "skip", reason: "prequel borrowed main schedule", title: incoming.title };
+        }
+      }
+    }
+
+    // 같은 공연이 이미 등록되어 있으면 → 병합 업데이트 (페스티벌 라인업 추가/수정 자동 반영)
+    const matched = existingEvents.find((ev) => isSameConcert(ev, incoming));
+
+    if (matched && matched.id) {
+      // 병합 전 라인업 스냅샷 — 새로 추가된 아티스트만 알림 대상으로 삼기 위함
+      const beforeMerge = { artistNames: matched.artistNames, dayLineups: matched.dayLineups };
+      const merged = mergeConcerts(matched, incoming, { incomingIsOfficial: isOfficialFestival });
+      // 재업로드 복원: 원본 삭제로 내려졌던(posterUnavailable) 공연에 새 포스터가 들어오면
+      // 숨김 해제 + 새 포스터로 강제 교체(병합은 옛 만료 URL을 유지하므로 덮어씀).
+      const incomingPersisted = /firebasestorage\.googleapis\.com|storage\.googleapis\.com|blob\.vercel-storage\.com/.test(
+        incoming.posterUrl || ""
+      );
+      const restoring = (matched as any).posterUnavailable && incomingPersisted;
+      await db.collection("events").doc(matched.id).update({
+        ...merged,
+        ...(restoring ? { posterUrl: incoming.posterUrl, posterUnavailable: FieldValue.delete() } : {}),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      Object.assign(matched, merged);
+      if (restoring) {
+        console.log(`[CRON][${accountName}] ♻️ 재업로드 복원: "${merged.title}" (숨김 해제 + 포스터 갱신)`);
+      }
+      console.log(`[CRON][${accountName}] 🔄 기존 공연에 병합: "${merged.title}"`);
+      // 기존 공연에 관심 아티스트가 라인업으로 새로 추가되면 그 아티스트만 알림 (실패해도 수집 유지)
+      await notifyMergedEventNewArtists(beforeMerge, merged, matched.id);
+      return { status: "merged", title: merged.title };
+    } else if (incoming.venueName) {
+      // ✅ 완전한 정보(제목+날짜+장소) → events에 직접 등록 (자동 발행)
+      const payload = {
+        title: incoming.title,
+        date: incoming.date,
+        endDate: incoming.endDate || "",
+        time: incoming.time || "",
+        venueName: incoming.venueName,
+        artistNames: incoming.artistNames || "",
+        sourceUrl: incoming.sourceUrl || "",
+        instagramUrl: incoming.instagramUrl || "",
+        price: incoming.price || "",
+        posterUrl: incoming.posterUrl || "",
+        // 공식 페스티벌 계정 출처면 포스터 잠금 (이후 밴드 공지 글이 못 덮어씀)
+        ...(isOfficialFestival && incoming.posterUrl ? { posterLocked: true } : {}),
+        ticketOpenAt: incoming.ticketOpenAt || "",
+        dayLineups: incoming.dayLineups || [],
+        createdAt: FieldValue.serverTimestamp(),
+        autoPublished: true, // 자동 발행 표시
+      };
+      const ref = await db.collection("events").add(payload);
+      existingEvents.push({ id: ref.id, ...payload });
+      console.log(`[CRON][${accountName}] ✅ 자동 발행 완료: "${incoming.title}"`);
+      // 좋아요(관심) 아티스트가 출연하면 구독자에게 새 공연 푸시 (실패해도 수집 흐름 유지)
+      await notifyNewEventFromRecord(incoming, ref.id);
+      return { status: "auto-published", title: incoming.title };
+    } else {
+      // ⏳ 제목+날짜는 있으나 장소 누락 → candidate_events로 (수동 승인 대기)
+      await db.collection("candidate_events").add({
+        rawPostId,
+        sourceAccountId: src.accountId,
+        sourceAccountName: accountName,
+        instaLink: realPost.instaLink,
+        caption: realPost.caption,
+        posterUrl: realPost.posterUrl,
+        parsedTitle: incoming.title || "",
+        parsedDate: incoming.date || "",
+        parsedEndDate: incoming.endDate || "",
+        parsedTime: incoming.time || "",
+        parsedVenue: "",
+        parsedArtists: incoming.artistNames || "",
+        parsedTicket: incoming.sourceUrl || "",
+        parsedPrice: incoming.price || "",
+        parsedDayLineups: incoming.dayLineups || [],
+        confidence: 0.9,
+        notes: "Cron Job: 장소 정보 누락으로 수동 승인 필요",
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      console.log(`[CRON][${accountName}] ⏳ 승인 큐 상신: "${incoming.title}" (장소 누락)`);
+      return { status: "queued", title: incoming.title };
+    }
+  }
+}
+
+// 재추출: 예전 "계정당 1건만 추출" 때문에 묻힌 raw_posts를 저장된 캡션으로 다시 판별합니다(Apify 비용 없음).
+// 이미 공연/승인대기로 이어진 게시물과 지난 공연은 건너뛰고, 처리한 글엔 reparsedAt을 남겨 반복하지 않습니다.
+async function reparseMissedPosts(db: any, FieldValue: any, openai: OpenAI, since: Date, limit: number) {
+  const [eventsSnap, candSnap, rawSnap, srcSnap] = await Promise.all([
+    db.collection("events").get(),
+    db.collection("candidate_events").get(),
+    db.collection("raw_posts").where("fetchedAt", ">=", since).get(),
+    db.collection("source_accounts").get(),
+  ]);
+  const existingEvents: ConcertRecord[] = eventsSnap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+  const used = new Set<string>(
+    [
+      ...existingEvents.map((e: any) => e.instagramUrl),
+      ...candSnap.docs.map((d: any) => d.data().instaLink),
+    ].filter(Boolean)
+  );
+  const categoryById = new Map<string, string>(srcSnap.docs.map((d: any) => [d.id, d.data().category || ""]));
+  const pending = rawSnap.docs.filter((d: any) => !d.data().reparsedAt && !used.has(d.data().instaLink));
+  const batch = pending.slice(0, limit);
+  const today = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const tally: Record<string, number> = {};
+  const found: string[] = [];
+
+  for (let i = 0; i < batch.length; i += 8) {
+    const chunk = batch.slice(i, i + 8);
+    const parsed = await Promise.all(
+      chunk.map((d: any) => extractEventFromPost(openai, d.data(), d.data().sourceAccountName))
+    );
+    for (let j = 0; j < chunk.length; j++) {
+      const raw = chunk[j].data();
+      const info = parsed[j];
+      const end = normalizeDateString(info.endDate) || normalizeDateString(info.date);
+      const src = {
+        accountId: raw.sourceAccountId,
+        accountName: raw.sourceAccountName,
+        category: categoryById.get(raw.sourceAccountId) || "",
+      };
+      const r: PostResult =
+        info.chosenIndex !== -1 && end && end < today
+          ? { status: "skip", reason: "past" }
+          : await processParsedPost(db, FieldValue, openai, existingEvents, src, raw, chunk[j].id, info);
+      await chunk[j].ref.update({ reparsedAt: FieldValue.serverTimestamp() });
+      tally[r.reason || r.status] = (tally[r.reason || r.status] || 0) + 1;
+      if (r.title && r.status !== "skip") found.push(`${r.status}: ${r.title}`);
+    }
+  }
+  return { pending: pending.length, processed: batch.length, remaining: pending.length - batch.length, tally, found };
+}
+
 // Vercel Cron Job 또는 외부 스케줄러에서 GET으로 호출합니다.
 // 보안을 위해 CRON_SECRET 과 일치하는 secret 파라미터가 있어야 실행됩니다.
 export async function GET(req: Request) {
@@ -265,6 +509,13 @@ export async function GET(req: Request) {
 
     const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
+    // 재추출 모드: GET /api/cron/fetch-sns?reparse=1&since=2026-10-01&limit=40 (remaining이 0이 될 때까지 반복 호출)
+    if (searchParams.get("reparse") === "1") {
+      const since = new Date(searchParams.get("since") || "2026-10-01");
+      const limit = Math.min(Number(searchParams.get("limit")) || 40, 80);
+      return NextResponse.json({ success: true, mode: "reparse", ...(await reparseMissedPosts(db, FieldValue, openai, since, limit)) });
+    }
+
     // 0. 사용자가 인스타 핸들과 함께 보낸 아티스트 요청을 자동 소스 등록 (이번 실행에서 바로 수집)
     const autoAdded = await autoAddRequestedSources(db, FieldValue).catch((e) => {
       console.warn("[CRON] 요청 자동 소스 추가 실패:", e);
@@ -314,8 +565,6 @@ export async function GET(req: Request) {
       const accountData = docSnap.data();
       const accountId = docSnap.id;
       const accountName = accountData.accountName;
-      // 페스티벌 공식 계정 출처 → 공식 포스터/라인업 우선 + 잠금 (밴드 공지 덮어쓰기 방지)
-      const isOfficialFestival = accountData.category === "페스티벌";
 
       try {
         console.log(`[CRON][${accountName}] 크롤링 시작...`);
@@ -382,208 +631,27 @@ export async function GET(req: Request) {
           continue;
         }
 
-        // [STEP 2] OpenAI로 공연 포스터 선별 및 정보 추출 (공유 프롬프트 사용)
-        const postsText = newPosts.map((p, i) => `[게시물 ${i}]\n- 캡션: ${p.caption}`).join("\n\n");
-
-        const aiRes = await openai.chat.completions.create({
-          model: "gpt-4o-mini",
-          messages: [{ role: "user", content: buildEventExtractionPrompt(postsText, accountName) }],
-          response_format: { type: "json_object" },
-        });
-
-        const parsedInfo = sanitizeParsedEvent(JSON.parse(aiRes.choices[0].message.content || "{}"));
-
-        // [STEP 3] 새 게시물 모두 raw_posts에 저장 (중복 방지용)
-        let targetRawPostId = "";
-        const bestIndex = (parsedInfo.chosenIndex !== undefined && parsedInfo.chosenIndex !== -1)
-          ? parsedInfo.chosenIndex : 0;
-
+        // [STEP 2] 게시물마다 따로 AI 판별(병렬) → 순서대로 등록/병합.
+        // 처리를 마친 게시물만 raw_posts에 저장하므로, 타임아웃 등으로 끊겨도 남은 게시물은 다음 방문 때 다시 처리됩니다.
+        const src: SourceCtx = { accountId, accountName, category: accountData.category || "" };
+        const parsedList = await Promise.all(newPosts.map((p) => extractEventFromPost(openai, p, accountName)));
         for (let i = 0; i < newPosts.length; i++) {
-          const p = newPosts[i];
-          const rawRef = await db.collection("raw_posts").add({
+          const post = newPosts[i];
+          const rawRef = db.collection("raw_posts").doc();
+          const r = await processParsedPost(db, FieldValue, openai, existingEvents, src, post, rawRef.id, parsedList[i]);
+          await rawRef.set({
             sourceAccountId: accountId,
             sourceAccountName: accountName,
-            instaLink: p.instaLink,
-            caption: p.caption,
-            posterUrl: p.posterUrl,
+            instaLink: post.instaLink,
+            caption: post.caption,
+            posterUrl: post.posterUrl,
             fetchedAt: FieldValue.serverTimestamp(),
           });
-          if (i === bestIndex) targetRawPostId = rawRef.id;
-        }
-
-        // [STEP 4] AI 판단 결과에 따라 분기:
-        //   정보 부족 → 수집 안 함 / 기존 공연과 동일 → 병합 업데이트 / 완전 → 자동 발행 / 장소만 누락 → 승인 큐
-        if (parsedInfo.chosenIndex === -1) {
-          console.log(`[CRON][${accountName}] 공연 게시물 아님으로 판별 → 수집 생략`);
-          results.push({ accountName, status: "skip", reason: "not concert post" });
-        } else if (!hasMinimumEventInfo(parsedInfo)) {
-          // 최소 기준(제목+날짜) 미달 → 아예 수집하지 않음
-          skippedCount++;
-          console.log(`[CRON][${accountName}] 정보 부족(제목/날짜 누락) → 수집 생략`);
-          results.push({ accountName, status: "skip", reason: "insufficient info" });
-        } else {
-          const realPost = newPosts[bestIndex];
-
-          // 날짜 범위 복원: "8.14~16" 형태가 date에 들어온 경우 endDate 도출
-          const range = extractDateRange(parsedInfo.date);
-          const incoming: ConcertRecord = {
-            title: parsedInfo.title,
-            date: range.start || normalizeDateString(parsedInfo.date),
-            endDate: normalizeDateString(parsedInfo.endDate) || range.end,
-            time: parsedInfo.time,
-            // 장소 정규화: 별칭 통일 + 쓰레기 값("지하" 등) 제거.
-            // 장소가 비고 공연장 계정이면 그 공연장으로 채움 (공연장 글은 대개 자기 공연장 공연)
-            venueName:
-              canonicalVenueName(parsedInfo.venueName) ||
-              (accountData.category === "공연장" ? venueForAccount(accountName) : ""),
-            artistNames: parsedInfo.artistNames,
-            sourceUrl: parsedInfo.ticketUrl,
-            instagramUrl: realPost.instaLink || "",
-            price: parsedInfo.price,
-            // 대표 이미지가 실제 포스터일 때만 사용 (티켓정보/타임테이블/안내카드면 비움 → 잘못된 포스터 방지).
-            // 포스터가 비어 있으면 단일 게시물에서 추가 스크랩 후 영구화 (포스터 없는 공연 방지)
-            posterUrl: parsedInfo.imageIsPoster === false
-              ? ""
-              : await persistPosterImage(
-                  realPost.posterUrl || (await scrapePosterUrl(realPost.instaLink)) || ""
-                ),
-            ticketOpenAt: parsedInfo.ticketOpenAt || "",
-            dayLineups: parsedInfo.dayLineups.map((d) => ({
-              date: normalizeDateString(d.date),
-              artists: d.artists,
-            })).filter((d) => d.date),
-          };
-
-          // 해외 공연/페스티벌은 저장하지 않음 (국내 인디씬만 수집)
-          if (!isKoreanEvent(incoming as any)) {
-            skippedCount++;
-            console.log(`[CRON][${accountName}] 해외 공연으로 판별 → 수집 생략: "${incoming.title}"`);
-            results.push({ accountName, status: "skip", reason: "overseas" });
-            continue;
-          }
-
-          // 공식 전용 페스티벌(예: 블록파티)은 공식 계정 글에서만 수집합니다.
-          // 밴드·공연장 계정이 "○○ 나가요/함께합니다"라며 올린 글은 같은 제목이어도 생략.
-          if (isNonOfficialFestivalPost(incoming.title, accountName)) {
-            skippedCount++;
-            console.log(`[CRON][${accountName}] 공식 계정 아님 → 공식 전용 페스티벌 수집 생략: "${incoming.title}"`);
-            results.push({ accountName, status: "skip", reason: "non-official festival source", title: incoming.title });
-            continue;
-          }
-
-          // 프리퀄/사전공연(부스트업·프리쇼 등)이 본 행사(메인 페스티벌)의 날짜·장소를
-          // 그대로 빌려온 오추출 처리: 같은 날짜+장소의 기존 "본 행사" 이벤트가 있으면
-          // 캡션에서 뽑은 날짜를 신뢰하지 않고, 포스터 이미지를 실제로 확인해
-          // 프리퀄 자신의 진짜 날짜/장소를 복원합니다.
-          //   · 이미지에서 (본 행사와) 다른 날짜를 찾으면 → 그 날짜로 교체해 별도 공연으로 수집.
-          //   · 이미지로도 확정 못 하면 → 메인 일정을 도용한 가짜이므로 수집 생략.
-          // (진짜 프리퀄은 자기만의 날짜·장소를 가지므로 애초에 이 조건에 안 걸립니다.)
-          if (isPrequelTitle(incoming.title) && incoming.date && incoming.venueName) {
-            const stealsMainSchedule = existingEvents.some(
-              (ev) =>
-                !isPrequelTitle(ev.title) &&
-                normalizeDateString(ev.date) === incoming.date &&
-                !!normalizeVenueKey(ev.venueName) &&
-                normalizeVenueKey(ev.venueName) === normalizeVenueKey(incoming.venueName)
-            );
-            if (stealsMainSchedule) {
-              const stolenDate = incoming.date;
-              const poster = await extractScheduleFromPoster(openai, realPost.posterUrl || "", incoming.title);
-              if (poster.date && poster.date !== stolenDate) {
-                // 이미지에서 프리퀄 자신의 날짜 확인 → 그 날짜/장소로 교체 후 별도 공연으로 진행
-                incoming.date = poster.date;
-                incoming.endDate = poster.endDate && poster.endDate !== poster.date ? poster.endDate : "";
-                incoming.venueName = poster.venue ? canonicalVenueName(poster.venue) || poster.venue : "";
-                console.log(`[CRON][${accountName}] 🖼️ 프리퀄 날짜 이미지 복원: "${incoming.title}" → ${incoming.date} @${incoming.venueName || "장소미정"}`);
-              } else {
-                skippedCount++;
-                console.log(`[CRON][${accountName}] 프리퀄이 본 행사 일정 도용(이미지로도 확정 불가) → 수집 생략: "${incoming.title}"`);
-                results.push({ accountName, status: "skip", reason: "prequel borrowed main schedule", title: incoming.title });
-                continue;
-              }
-            }
-          }
-
-          // 같은 공연이 이미 등록되어 있으면 → 병합 업데이트 (페스티벌 라인업 추가/수정 자동 반영)
-          const matched = existingEvents.find((ev) => isSameConcert(ev, incoming));
-
-          if (matched && matched.id) {
-            // 병합 전 라인업 스냅샷 — 새로 추가된 아티스트만 알림 대상으로 삼기 위함
-            const beforeMerge = { artistNames: matched.artistNames, dayLineups: matched.dayLineups };
-            const merged = mergeConcerts(matched, incoming, { incomingIsOfficial: isOfficialFestival });
-            // 재업로드 복원: 원본 삭제로 내려졌던(posterUnavailable) 공연에 새 포스터가 들어오면
-            // 숨김 해제 + 새 포스터로 강제 교체(병합은 옛 만료 URL을 유지하므로 덮어씀).
-            const incomingPersisted = /firebasestorage\.googleapis\.com|storage\.googleapis\.com|blob\.vercel-storage\.com/.test(
-              incoming.posterUrl || ""
-            );
-            const restoring = (matched as any).posterUnavailable && incomingPersisted;
-            await db.collection("events").doc(matched.id).update({
-              ...merged,
-              ...(restoring ? { posterUrl: incoming.posterUrl, posterUnavailable: FieldValue.delete() } : {}),
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-            Object.assign(matched, merged);
-            if (restoring) {
-              console.log(`[CRON][${accountName}] ♻️ 재업로드 복원: "${merged.title}" (숨김 해제 + 포스터 갱신)`);
-            }
-            mergedCount++;
-            console.log(`[CRON][${accountName}] 🔄 기존 공연에 병합: "${merged.title}"`);
-            results.push({ accountName, status: "merged", title: merged.title });
-            // 기존 공연에 관심 아티스트가 라인업으로 새로 추가되면 그 아티스트만 알림 (실패해도 수집 유지)
-            await notifyMergedEventNewArtists(beforeMerge, merged, matched.id);
-          } else if (incoming.venueName) {
-            // ✅ 완전한 정보(제목+날짜+장소) → events에 직접 등록 (자동 발행)
-            const payload = {
-              title: incoming.title,
-              date: incoming.date,
-              endDate: incoming.endDate || "",
-              time: incoming.time || "",
-              venueName: incoming.venueName,
-              artistNames: incoming.artistNames || "",
-              sourceUrl: incoming.sourceUrl || "",
-              instagramUrl: incoming.instagramUrl || "",
-              price: incoming.price || "",
-              posterUrl: incoming.posterUrl || "",
-              // 공식 페스티벌 계정 출처면 포스터 잠금 (이후 밴드 공지 글이 못 덮어씀)
-              ...(isOfficialFestival && incoming.posterUrl ? { posterLocked: true } : {}),
-              ticketOpenAt: incoming.ticketOpenAt || "",
-              dayLineups: incoming.dayLineups || [],
-              createdAt: FieldValue.serverTimestamp(),
-              autoPublished: true, // 자동 발행 표시
-            };
-            const ref = await db.collection("events").add(payload);
-            existingEvents.push({ id: ref.id, ...payload });
-            autoPublishCount++;
-            console.log(`[CRON][${accountName}] ✅ 자동 발행 완료: "${incoming.title}"`);
-            results.push({ accountName, status: "auto-published", title: incoming.title });
-            // 좋아요(관심) 아티스트가 출연하면 구독자에게 새 공연 푸시 (실패해도 수집 흐름 유지)
-            await notifyNewEventFromRecord(incoming, ref.id);
-          } else {
-            // ⏳ 제목+날짜는 있으나 장소 누락 → candidate_events로 (수동 승인 대기)
-            await db.collection("candidate_events").add({
-              rawPostId: targetRawPostId,
-              sourceAccountId: accountId,
-              sourceAccountName: accountName,
-              instaLink: realPost.instaLink,
-              caption: realPost.caption,
-              posterUrl: realPost.posterUrl,
-              parsedTitle: incoming.title || "",
-              parsedDate: incoming.date || "",
-              parsedEndDate: incoming.endDate || "",
-              parsedTime: incoming.time || "",
-              parsedVenue: "",
-              parsedArtists: incoming.artistNames || "",
-              parsedTicket: incoming.sourceUrl || "",
-              parsedPrice: incoming.price || "",
-              parsedDayLineups: incoming.dayLineups || [],
-              confidence: 0.9,
-              notes: "Cron Job: 장소 정보 누락으로 수동 승인 필요",
-              createdAt: FieldValue.serverTimestamp(),
-            });
-            newCandidateCount++;
-            console.log(`[CRON][${accountName}] ⏳ 승인 큐 상신: "${incoming.title}" (장소 누락)`);
-            results.push({ accountName, status: "queued", title: incoming.title });
-          }
+          if (r.status === "auto-published") autoPublishCount++;
+          else if (r.status === "merged") mergedCount++;
+          else if (r.status === "queued") newCandidateCount++;
+          else if (r.reason !== "not concert post") skippedCount++;
+          if (r.reason !== "not concert post") results.push({ accountName, ...r });
         }
 
       } catch (accountError: any) {
