@@ -437,15 +437,23 @@ async function reparseMissedPosts(db: any, FieldValue: any, openai: OpenAI, sinc
       const raw = chunk[j].data();
       const info = parsed[j];
       const end = normalizeDateString(info.endDate) || normalizeDateString(info.date);
+      // 오래된 raw_posts엔 sourceAccountId가 없는 경우가 있음(undefined는 Firestore 저장 불가)
       const src = {
-        accountId: raw.sourceAccountId,
-        accountName: raw.sourceAccountName,
+        accountId: raw.sourceAccountId || "",
+        accountName: raw.sourceAccountName || "",
         category: categoryById.get(raw.sourceAccountId) || "",
       };
-      const r: PostResult =
-        info.chosenIndex !== -1 && end && end < today
-          ? { status: "skip", reason: "past" }
-          : await processParsedPost(db, FieldValue, openai, existingEvents, src, raw, chunk[j].id, info);
+      let r: PostResult;
+      try {
+        r =
+          info.chosenIndex !== -1 && end && end < today
+            ? { status: "skip", reason: "past" }
+            : await processParsedPost(db, FieldValue, openai, existingEvents, src, raw, chunk[j].id, info);
+      } catch (e) {
+        // 게시물 하나의 오류로 배치 전체가 멈추지 않게 기록만 하고 다음으로
+        console.error(`[REPARSE] ${raw.instaLink} 처리 실패:`, e);
+        r = { status: "skip", reason: "error" };
+      }
       await chunk[j].ref.update({ reparsedAt: FieldValue.serverTimestamp() });
       tally[r.reason || r.status] = (tally[r.reason || r.status] || 0) + 1;
       if (r.title && r.status !== "skip") found.push(`${r.status}: ${r.title}`);
