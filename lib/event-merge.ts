@@ -278,7 +278,22 @@ export function dateRangeGapDays(
 //  a) 제목이 유사하고 장소가 충돌하지 않음 (한쪽이 비어 있어도 허용)
 //  b) 장소가 동일(비어 있지 않음)하고 라인업이 절반 이상 겹침
 //  c) 라인업이 70% 이상 겹침 (양쪽 모두 2팀 이상) — 제목을 다르게 뽑아온 같은 공연 케이스
+// 시작 시각이 크게 다른가(90분↑). 입장·시작 시각 차이(보통 1시간 이내)는 같은 공연으로 둡니다.
+function startTimesConflict(a?: string, b?: string): boolean {
+  const toMin = (t?: string) => {
+    const m = String(t || "").match(/(\d{1,2}):(\d{2})/);
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  };
+  const ma = toMin(a);
+  const mb = toMin(b);
+  return ma !== null && mb !== null && Math.abs(ma - mb) >= 90;
+}
+
 export function isSameConcert(a: ConcertRecord, b: ConcertRecord): boolean {
+  // 페스티벌이 아닌 공연이 시작 시각이 크게 다르면(낮공/밤공, 같은 공연장의 다른 행사) 다른 공연.
+  // 페스티벌은 시간대별 무대가 많아 시각이 달라도 같은 행사일 수 있어 제외합니다.
+  if (startTimesConflict(a.time, b.time) && !looksLikeFestival(a) && !looksLikeFestival(b)) return false;
+
   const venueA = normalizeVenueKey(a.venueName);
   const venueB = normalizeVenueKey(b.venueName);
   const venueEqual = !!venueA && venueA === venueB;

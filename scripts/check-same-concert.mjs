@@ -25,4 +25,10 @@ assert.ok(!isSameConcert(ev("Get Away", "아벨, 일루반"), ev("EMO NIGHT", "L
 // 날짜가 다르면 합치지 않음
 assert.ok(!isSameConcert(ev("세진 Episode", "세진"), ev("세진 Episode", "세진", "롤링홀", "2026-12-27")));
 
+// 시작 시각이 90분 이상 다르면 다른 공연(낮공/밤공) — 단 페스티벌은 예외
+const at = (title, time, extra = {}) => ({ ...ev(title, "세진"), time, ...extra });
+assert.ok(!isSameConcert(at("세진 Episode", "14:00"), at("세진 Episode", "19:00")));
+assert.ok(isSameConcert(at("세진 Episode", "19:00"), at("세진 Episode", "19:30"))); // 입장/시작 차이
+assert.ok(isSameConcert(at("2026 ○○ 페스티벌", "12:00"), at("2026 ○○ 페스티벌", "18:00")));
+
 console.log("ok");
