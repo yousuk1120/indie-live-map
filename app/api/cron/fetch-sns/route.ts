@@ -289,9 +289,13 @@ export async function GET(req: Request) {
     //   방치된 계정이 우선 갱신되도록 매 실행 순서를 회전시킵니다.
     const lastFetchedSeconds = (d: any) =>
       d.data().lastFetchedAt?.seconds ?? d.data().lastFetchedAt?._seconds ?? 0;
-    const orderedDocs = [...sourcesSnap.docs].sort(
-      (a, b) => lastFetchedSeconds(a) - lastFetchedSeconds(b)
-    );
+    // Apify 무료 $5/월(계정 1회 $0.0026) 안에 맞추려고 계정당 36시간에 한 번만 수집.
+    // (제한 없을 땐 하루 5패스 × 약 20계정 = 월 $7~11로 한도 초과 → 수집 중단)
+    const REFETCH_AFTER_SECONDS = 36 * 60 * 60;
+    const nowSeconds = Date.now() / 1000;
+    const orderedDocs = [...sourcesSnap.docs]
+      .filter((d) => nowSeconds - lastFetchedSeconds(d) >= REFETCH_AFTER_SECONDS)
+      .sort((a, b) => lastFetchedSeconds(a) - lastFetchedSeconds(b));
 
     // 기존 events 목록 로드 (중복 체크 + 병합용)
     const existingEventsSnap = await db.collection("events").get();
