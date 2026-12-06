@@ -3,8 +3,8 @@ import { fetchEvents } from "@/lib/fetch-events";
 import PageShell from "./components/page-shell";
 import HomeView from "./components/home-view";
 
-// 임시 캐시 무효화: 즉시 최신 데이터를 불러옵니다.
-export const revalidate = 0;
+// 5분 ISR (달력/지도와 동일). 0이면 방문마다 공연 전체를 다시 읽어 Firestore 무료 읽기 한도(5만/일)를 소진함.
+export const revalidate = 300;
 
 export const metadata: Metadata = {
   title: "라이브클럽맵 | 인디 공연 일정",

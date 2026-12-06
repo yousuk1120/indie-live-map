@@ -71,7 +71,8 @@ export async function GET(req: Request) {
 
     const today = kstDateStr(0);
     const tomorrow = kstDateStr(1);
-    const eventsSnap = await db.collection("events").get();
+    // 30분마다 도는 크론이라 전체(500+건)를 읽으면 하루 2.5만 읽기 → 무료 한도 절반. 오늘 이후 공연만 읽음.
+    const eventsSnap = await db.collection("events").where("date", ">=", today).get();
     const events = eventsSnap.docs.map((d: any) => ({ id: d.id, ref: d.ref, ...d.data() }));
 
     const result = { ticketOpen: 0, dayBefore: 0, digest: 0 };
