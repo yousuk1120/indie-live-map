@@ -9,6 +9,7 @@ import {
   isFestivalEvent,
   getEventDates,
   sortEventsForDay,
+  kstToday,
 } from "@/lib/events";
 import { useTicketbook } from "@/lib/ticketbook";
 import { ScheduleRow } from "./event-cards";
@@ -26,7 +27,8 @@ export default function CalendarView({
   initialEvents: EventItem[];
   loadError: string;
 }) {
-  const [currentMonth, setCurrentMonth] = useState(new Date());
+  // KST 오늘의 정오(UTC)로 시작 → 어느 시간대에서 렌더해도 같은 연·월 (매월 1일 새벽 서버/화면 어긋남 방지)
+  const [currentMonth, setCurrentMonth] = useState(() => new Date(`${kstToday()}T12:00:00Z`));
   const [selectedDate, setSelectedDate] = useState("");
   const { isSaved } = useTicketbook();
 

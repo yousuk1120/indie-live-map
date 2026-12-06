@@ -12,24 +12,20 @@ import {
   isFestivalEvent,
   formatSchedule,
   getDaysUntil,
+  kstToday,
+  daysFromKstToday,
 } from "@/lib/events";
 import { useTicketbook } from "@/lib/ticketbook";
 import { useArtistPrefs } from "@/lib/artist-prefs";
 
 type Filter = "all" | "today" | "week" | "festival" | "favorite";
 
-function todayKey(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-}
+const todayKey = kstToday;
 
 function daysToStart(event: EventItem): number {
   const dates = getEventDates(event);
   if (!dates.length) return Infinity;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const first = new Date(`${dates[0]}T00:00:00`);
-  return Math.round((first.getTime() - today.getTime()) / 86_400_000);
+  return daysFromKstToday(dates[0]);
 }
 
 function HeartIcon({ filled }: { filled: boolean }) {

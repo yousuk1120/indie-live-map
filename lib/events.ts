@@ -73,17 +73,24 @@ export function eventTimestamp(event: EventItem) {
   return Number.isNaN(parsed.getTime()) ? Number.POSITIVE_INFINITY : parsed.getTime();
 }
 
+// 한국 기준 오늘(YYYY-MM-DD). 서버(Vercel, UTC)와 브라우저(KST)가 같은 날을 보게 해야
+// 자정~오전 9시에 서버 렌더와 화면이 어긋나지 않음(React #418).
+export function kstToday(): string {
+  return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+// KST 오늘부터 date(YYYY-MM-DD)까지 남은 일수. 실행 환경 시간대와 무관.
+export function daysFromKstToday(date: string): number {
+  return Math.round((Date.parse(`${date}T00:00:00Z`) - Date.parse(`${kstToday()}T00:00:00Z`)) / 86_400_000);
+}
+
 export function isFutureEvent(event: EventItem) {
   const date = normalizeDate(event.date);
   if (!date) return false;
 
-  // 멀티데이 공연은 종료일 기준으로 판정 (진행 중인 페스티벌도 노출)
+  // 멀티데이 공연은 종료일 기준으로 판정 (진행 중인 페스티벌도 노출). 오늘 공연 포함
   const endDate = normalizeDate(event.endDate) || date;
-  const eventEnd = new Date(`${endDate}T23:59:59`).getTime();
-  const endOfToday = new Date();
-  endOfToday.setHours(23, 59, 59, 999);
-
-  return eventEnd > endOfToday.getTime();
+  return endDate >= kstToday();
 }
 
 // 공연이 진행되는 모든 날짜 키(YYYY-MM-DD) 목록. 달력 표시용. (최대 21일로 제한)
@@ -413,10 +420,7 @@ export function sortEventsForDay(events: EventItem[]): EventItem[] {
 export function getDaysUntil(event: EventItem): string {
   const date = normalizeDate(event.date);
   if (!date) return "";
-  const now = new Date();
-  now.setHours(0, 0, 0, 0);
-  const eventDate = new Date(`${date}T00:00:00`);
-  const diff = Math.ceil((eventDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+  const diff = daysFromKstToday(date);
   if (diff === 0) return "TODAY";
   if (diff === 1) return "D-1";
   if (diff <= 7) return `D-${diff}`;
