@@ -14,6 +14,7 @@ import { isNonOfficialFestivalPost, isPrequelTitle } from "@/lib/official-festiv
 import { extractScheduleFromPoster } from "@/lib/poster-vision";
 import { canonicalVenueName, venueForAccount } from "@/lib/venues";
 import { persistPosterImage, getLastPersistError } from "@/lib/poster";
+import { fetchLatestPostsViaGraph } from "@/lib/instagram-graph";
 import { isKoreanEvent } from "@/lib/events";
 import { sendAdminAlert, notifyPendingArtistRequests } from "@/lib/notify-admin";
 import { notifyNewEventFromRecord, notifyMergedEventNewArtists } from "@/lib/push-new-event";
@@ -569,6 +570,8 @@ export async function GET(req: Request) {
     let autoPublishCount = 0;
     let mergedCount = 0;
     let skippedCount = 0;
+    let viaGraphCount = 0; // 공식 API로 가져온 계정 수 (나머지는 Apify)
+    let graphTokenError = ""; // 공식 API 토큰 만료·무효 시 관리자 알림용
 
     for (const docSnap of orderedDocs) {
       const accountData = docSnap.data();
@@ -578,30 +581,44 @@ export async function GET(req: Request) {
       try {
         console.log(`[CRON][${accountName}] 크롤링 시작...`);
 
-        // [STEP 1] Apify 크롤링으로 최근 게시물 가져오기
-        const apifyRes = await fetch(
-          `https://api.apify.com/v2/acts/apify~instagram-profile-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              usernames: [accountName],
-              resultsLimit: 3,
-            }),
-          }
-        );
+        // [STEP 1] 최근 게시물: 인스타 공식 API(무료) 우선, 안 되면(미설정·개인 계정·오류) Apify(유료)
+        let realPosts: PostInput[];
+        const graph = await fetchLatestPostsViaGraph(accountName);
+        if (graph.ok) {
+          realPosts = graph.posts;
+          viaGraphCount++;
+        } else {
+          if (graph.reason === "token") graphTokenError = graph.detail || "token";
+          else if (graph.reason !== "unconfigured") console.log(`[CRON][${accountName}] 공식 API 불가(${graph.reason}) → Apify: ${graph.detail || ""}`);
 
-        if (!apifyRes.ok) {
-          console.error(`[CRON][${accountName}] Apify 크롤링 실패: ${apifyRes.status} ${apifyRes.statusText}`);
-          results.push({ accountName, status: "error", error: `Apify ${apifyRes.status}` });
-          continue;
+          const apifyRes = await fetch(
+            `https://api.apify.com/v2/acts/apify~instagram-profile-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                usernames: [accountName],
+                resultsLimit: 3,
+              }),
+            }
+          );
+
+          if (!apifyRes.ok) {
+            console.error(`[CRON][${accountName}] Apify 크롤링 실패: ${apifyRes.status} ${apifyRes.statusText}`);
+            results.push({ accountName, status: "error", error: `Apify ${apifyRes.status}` });
+            continue;
+          }
+
+          const apifyData = await apifyRes.json();
+          const profileData = Array.isArray(apifyData) ? apifyData[0] : null;
+          realPosts = (profileData?.latestPosts ?? []).slice(0, 10).map((p: any) => ({
+            instaLink: p.url ?? `https://www.instagram.com/p/${p.shortCode}/`,
+            caption: p.caption ?? "",
+            posterUrl: p.displayUrl ?? p.thumbnailUrl ?? "",
+          }));
         }
 
-        const apifyData = await apifyRes.json();
-        const profileData = Array.isArray(apifyData) ? apifyData[0] : null;
-        const latestPosts = profileData?.latestPosts ?? [];
-
-        // Apify 스크랩 성공 → 결과(신규/중복/없음)와 무관하게 "방문함"으로 즉시 표시.
+        // 게시물 조회 성공 → 결과(신규/중복/없음)와 무관하게 "방문함"으로 즉시 표시.
         // starvation 회전 정렬(stalest-first)의 기준값이므로 모든 경로에서 갱신돼야 합니다.
         await db
           .collection("source_accounts")
@@ -609,17 +626,11 @@ export async function GET(req: Request) {
           .update({ lastFetchedAt: FieldValue.serverTimestamp() })
           .catch(() => {});
 
-        if (latestPosts.length === 0) {
+        if (realPosts.length === 0) {
           console.log(`[CRON][${accountName}] 최근 게시물이 없습니다.`);
           results.push({ accountName, status: "skip", reason: "no posts" });
           continue;
         }
-
-        const realPosts = latestPosts.slice(0, 10).map((p: any) => ({
-          instaLink: p.url ?? `https://www.instagram.com/p/${p.shortCode}/`,
-          caption: p.caption ?? "",
-          posterUrl: p.displayUrl ?? p.thumbnailUrl ?? "",
-        }));
 
         // [중복 검사] 이미 raw_posts에 존재하는 게시물 제외
         const newPosts = [];
@@ -724,7 +735,15 @@ export async function GET(req: Request) {
       );
     }
 
-    const summary = `${sourcesSnap.size}개 계정 순회 완료. 자동 발행 ${autoPublishCount}건, 병합 ${mergedCount}건, 승인 대기 ${newCandidateCount}건, 정보 부족 생략 ${skippedCount}건, 포스터 백필 ${backfilledPosters}건, 요청 알림 ${notifiedRequests}건.`;
+    // [알림] 공식 API 토큰이 만료·무효면 이번 실행은 전부 Apify(유료)로 대체됨 → 재발급 필요
+    if (graphTokenError) {
+      await sendAdminAlert("🔑 인스타 공식 API 토큰 오류 — Apify(유료)로 대체 수집 중", [
+        `오류: ${graphTokenError}`,
+        "토큰 재발급: node scripts/ig-graph-setup.mjs 실행 후 Vercel env IG_GRAPH_TOKEN 교체·재배포",
+      ]);
+    }
+
+    const summary = `${sourcesSnap.size}개 계정 순회 완료(공식 API ${viaGraphCount}개). 자동 발행 ${autoPublishCount}건, 병합 ${mergedCount}건, 승인 대기 ${newCandidateCount}건, 정보 부족 생략 ${skippedCount}건, 포스터 백필 ${backfilledPosters}건, 요청 알림 ${notifiedRequests}건.`;
     console.log(`[CRON] ${summary}`);
 
     return NextResponse.json({
