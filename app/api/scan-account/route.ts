@@ -1,20 +1,9 @@
 import { NextResponse } from "next/server";
 import OpenAI from "openai";
 import { verifyAdminRequest } from "@/lib/api-auth";
-import { buildEventExtractionPrompt, sanitizeParsedEvent } from "@/lib/ai-event-prompt";
-import {
-  type ConcertRecord,
-  hasMinimumEventInfo,
-  isSameConcert,
-  mergeConcerts,
-  normalizeDateString,
-  extractDateRange,
-} from "@/lib/event-merge";
-import { canonicalVenueName, venueForAccount } from "@/lib/venues";
-import { persistPosterImage } from "@/lib/poster";
-import { isKoreanEvent } from "@/lib/events";
+import { type ConcertRecord } from "@/lib/event-merge";
+import { extractEventFromPost, processParsedPost } from "@/lib/post-processing";
 import { alertApiError, sendAdminAlert } from "@/lib/notify-admin";
-import { notifyNewEventFromRecord, notifyMergedEventNewArtists } from "@/lib/push-new-event";
 
 // 아티스트/계정 하나를 "깊게" 훑어 앞으로 열릴 공연을 전부 수집합니다.
 // 크론은 계정마다 최근 게시물에서 "가장 좋은 1건"만 뽑지만, 여기서는 게시물마다 개별
@@ -136,137 +125,40 @@ async function handle(req: Request) {
     const existingSnap = await db.collection("events").get();
     const existingEvents: ConcertRecord[] = existingSnap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
     const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-    const isOfficialFestival = category === "페스티벌";
-    // 오늘(KST) 이전에 끝난 공연은 "예정 공연"이 아니므로 제외 —
-    // AI 프롬프트는 연도만 알고 오늘 날짜를 몰라, 지난 공연을 걸러내지 못하기 때문.
-    const todayKST = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+    const src = { accountId: sourceRef.id, accountName, category };
 
     let added = 0, merged = 0, queued = 0, skipped = 0;
     const results: Array<{ title: string; status: string }> = [];
 
     for (const p of posts) {
-      // 게시물마다 개별 추출 (크론의 "계정당 1건 선택"과 달리 모든 예정 공연을 잡기 위함)
+      // 게시물마다 개별 추출 → 크론과 같은 처리 흐름(회차 분리·날짜 가드·지난 공연 제외·병합)
       let parsed;
       try {
-        const aiRes = await openai.chat.completions.create({
-          model: "gpt-4o-mini",
-          messages: [{ role: "user", content: buildEventExtractionPrompt(`[게시물 0]\n- 캡션: ${p.caption}`, accountName) }],
-          response_format: { type: "json_object" },
-        });
-        parsed = sanitizeParsedEvent(JSON.parse(aiRes.choices[0].message.content || "{}"));
+        parsed = await extractEventFromPost(openai, p, accountName);
       } catch {
         skipped++;
         continue;
       }
 
-      // 원본 게시물 기록(크론 중복 재처리 방지) — 이미 있으면 스킵
+      // 원본 게시물 기록(크론 중복 재처리 방지) — 이미 있으면 그 문서를 씀
       const existRaw = await db.collection("raw_posts").where("instaLink", "==", p.instaLink).limit(1).get();
-      if (existRaw.empty) {
-        await db.collection("raw_posts").add({
-          sourceAccountName: accountName,
-          instaLink: p.instaLink,
-          caption: p.caption,
-          posterUrl: p.posterUrl,
-          fetchedAt: FieldValue.serverTimestamp(),
-        });
-      }
+      const rawRef = existRaw.empty
+        ? await db.collection("raw_posts").add({
+            sourceAccountId: sourceRef.id,
+            sourceAccountName: accountName,
+            instaLink: p.instaLink,
+            caption: p.caption,
+            posterUrl: p.posterUrl,
+            fetchedAt: FieldValue.serverTimestamp(),
+          })
+        : existRaw.docs[0].ref;
 
-      if (parsed.chosenIndex === -1 || !hasMinimumEventInfo(parsed)) {
-        skipped++;
-        continue;
-      }
-
-      const range = extractDateRange(parsed.date);
-      const incoming: ConcertRecord = {
-        title: parsed.title,
-        date: range.start || normalizeDateString(parsed.date),
-        endDate: normalizeDateString(parsed.endDate) || range.end,
-        time: parsed.time,
-        venueName:
-          canonicalVenueName(parsed.venueName) || (category === "공연장" ? venueForAccount(accountName) : ""),
-        artistNames: parsed.artistNames,
-        sourceUrl: parsed.ticketUrl,
-        instagramUrl: p.instaLink,
-        price: parsed.price,
-        // 대표 이미지가 실제 포스터일 때만 사용 (티켓정보/타임테이블/안내카드면 비움)
-        posterUrl: parsed.imageIsPoster === false ? "" : await persistPosterImage(p.posterUrl || ""),
-        ticketOpenAt: parsed.ticketOpenAt || "",
-        dayLineups: parsed.dayLineups
-          .map((d) => ({ date: normalizeDateString(d.date), artists: d.artists }))
-          .filter((d) => d.date),
-      };
-
-      if (!isKoreanEvent(incoming as any)) {
-        skipped++;
-        continue;
-      }
-
-      // 지난 공연 제외 (종료일 기준). 예정 공연만 백필.
-      const evStart = incoming.date || "";
-      const evEnd = (incoming.endDate && incoming.endDate >= evStart ? incoming.endDate : evStart) || "";
-      if (evEnd && evEnd < todayKST) {
-        skipped++;
-        continue;
-      }
-
-      const matched = existingEvents.find((ev) => isSameConcert(ev, incoming));
-      if (matched && matched.id) {
-        // 병합 전 라인업 스냅샷 — 새로 추가된 아티스트만 알림 대상으로 삼기 위함
-        const beforeMerge = { artistNames: matched.artistNames, dayLineups: matched.dayLineups };
-        const mergedRec = mergeConcerts(matched, incoming, { incomingIsOfficial: isOfficialFestival });
-        await db.collection("events").doc(matched.id).update({ ...mergedRec, updatedAt: FieldValue.serverTimestamp() });
-        Object.assign(matched, mergedRec);
-        merged++;
-        results.push({ title: mergedRec.title || "", status: "merged" });
-        // 기존 공연에 관심 아티스트가 라인업으로 새로 추가되면 그 아티스트만 알림
-        await notifyMergedEventNewArtists(beforeMerge, mergedRec, matched.id);
-      } else if (incoming.venueName) {
-        const payload = {
-          title: incoming.title,
-          date: incoming.date,
-          endDate: incoming.endDate || "",
-          time: incoming.time || "",
-          venueName: incoming.venueName,
-          artistNames: incoming.artistNames || "",
-          sourceUrl: incoming.sourceUrl || "",
-          instagramUrl: incoming.instagramUrl || "",
-          price: incoming.price || "",
-          posterUrl: incoming.posterUrl || "",
-          ...(isOfficialFestival && incoming.posterUrl ? { posterLocked: true } : {}),
-          ticketOpenAt: incoming.ticketOpenAt || "",
-          dayLineups: incoming.dayLineups || [],
-          createdAt: FieldValue.serverTimestamp(),
-          autoPublished: true,
-        };
-        const ref = await db.collection("events").add(payload);
-        existingEvents.push({ id: ref.id, ...payload });
-        added++;
-        results.push({ title: incoming.title || "", status: "added" });
-        // 좋아요(관심) 아티스트가 출연하면 구독자에게 새 공연 푸시 (실패해도 백필 흐름 유지)
-        await notifyNewEventFromRecord(incoming, ref.id);
-      } else {
-        // 장소 누락 → 승인 큐
-        await db.collection("candidate_events").add({
-          sourceAccountName: accountName,
-          instaLink: p.instaLink,
-          caption: p.caption,
-          posterUrl: p.posterUrl,
-          parsedTitle: incoming.title || "",
-          parsedDate: incoming.date || "",
-          parsedEndDate: incoming.endDate || "",
-          parsedTime: incoming.time || "",
-          parsedVenue: "",
-          parsedArtists: incoming.artistNames || "",
-          parsedTicket: incoming.sourceUrl || "",
-          parsedPrice: incoming.price || "",
-          parsedDayLineups: incoming.dayLineups || [],
-          confidence: 0.9,
-          notes: "scan-account: 장소 정보 누락으로 수동 승인 필요",
-          createdAt: FieldValue.serverTimestamp(),
-        });
-        queued++;
-        results.push({ title: incoming.title || "", status: "queued" });
-      }
+      const r = await processParsedPost(db, FieldValue, openai, existingEvents, src, p, rawRef.id, parsed);
+      if (r.status === "auto-published") added++;
+      else if (r.status === "merged") merged++;
+      else if (r.status === "queued") queued++;
+      else skipped++;
+      if (r.title && r.status !== "skip") results.push({ title: r.title, status: r.status === "auto-published" ? "added" : r.status });
     }
 
     return NextResponse.json({
