@@ -8,10 +8,11 @@ import { useRouter } from "next/navigation";
 import { formatSchedule, normalizeDate } from "@/lib/events";
 import { useTicketbook, type TicketRecord } from "@/lib/ticketbook";
 import { EventListRow } from "./event-cards";
+import PosterWall from "./poster-wall";
 
 export default function TicketbookView() {
   const { saved, records, syncState, userEmail, linkWithGoogle } = useTicketbook();
-  const [tab, setTab] = useState<"upcoming" | "history">("upcoming");
+  const [tab, setTab] = useState<"upcoming" | "history" | "posters">("upcoming");
   const [linking, setLinking] = useState(false);
 
   const handleLink = async () => {
@@ -23,11 +24,6 @@ export default function TicketbookView() {
       setLinking(false);
     }
   };
-
-  // 로그인(Google 연결) 전에는 저장/관람기록을 보여주지 않고 로그인 안내만 표시
-  if (syncState !== "linked") {
-    return <TicketbookLoginGate onLink={handleLink} linking={linking} />;
-  }
 
   // 통계
   const stats = useMemo(() => {
@@ -55,6 +51,12 @@ export default function TicketbookView() {
     }
     return Array.from(groups.entries()).sort(([a], [b]) => (a > b ? -1 : 1));
   }, [records]);
+
+  // 로그인(Google 연결) 전에는 저장/관람기록을 보여주지 않고 로그인 안내만 표시
+  // (훅 호출 뒤에 둬야 로그인 전후로 훅 개수가 바뀌지 않음)
+  if (syncState !== "linked") {
+    return <TicketbookLoginGate onLink={handleLink} linking={linking} />;
+  }
 
   return (
     <>
@@ -120,7 +122,27 @@ export default function TicketbookView() {
         >
           관람 기록 {records.length > 0 && <span className="ml-1.5 tabular-nums">{records.length}</span>}
         </button>
+        <button
+          type="button"
+          onClick={() => setTab("posters")}
+          className={`flex h-10 flex-1 items-center justify-center rounded-xl text-sm font-semibold transition-all duration-300 active:scale-95 ${
+            tab === "posters" ? "bg-[var(--accent)] text-[#0a0a12] shadow-[0_2px_16px_var(--accent-glow)]" : "text-[var(--muted)] hover:text-[var(--text)]"
+          }`}
+        >
+          포스터 벽
+        </button>
       </div>
+
+      {/* ─── 포스터 벽 + 연말 결산 카드 ─── */}
+      {tab === "posters" &&
+        (records.length ? (
+          <PosterWall records={records} />
+        ) : (
+          <EmptyState
+            title="아직 모인 포스터가 없습니다"
+            description="저장한 공연이 끝나면 관람 기록이 되고, 그 포스터가 여기 연도별로 모입니다."
+          />
+        ))}
 
       {/* ─── 저장한 공연 ─── */}
       {tab === "upcoming" && (
