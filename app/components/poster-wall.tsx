@@ -1,25 +1,23 @@
 "use client";
 
-// 티켓북 — 포스터 벽: 다녀온 공연 포스터를 연도별 격자로 모아 보고, 연말 결산 카드를 만듭니다.
+// 티켓북 — 포스터 벽: 다녀온 공연 포스터를 연도별 격자로 모아 봅니다.
 
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { TicketRecord } from "@/lib/ticketbook";
-import { buildRecap, posterSrc, recordYears } from "@/lib/recap";
-import { shareRecapImage } from "@/lib/share-image";
+
+// 외부 포스터는 같은 출처 프록시로 (비공개 Blob 인증)
+function posterSrc(url?: string): string {
+  if (!url) return "";
+  return url.startsWith("http") ? `/api/proxy-image?url=${encodeURIComponent(url)}` : url;
+}
 
 export default function PosterWall({ records }: { records: TicketRecord[] }) {
-  const years = useMemo(() => recordYears(records), [records]);
-  const [making, setMaking] = useState("");
-
-  const makeRecap = async (year: string) => {
-    setMaking(year);
-    try {
-      await shareRecapImage(buildRecap(records, year));
-    } finally {
-      setMaking("");
-    }
-  };
+  // 관람 기록이 있는 연도들(최신순)
+  const years = useMemo(
+    () => [...new Set(records.map((r) => (r.watchedDate || "").slice(0, 4)).filter((y) => /^\d{4}$/.test(y)))].sort().reverse(),
+    [records],
+  );
 
   return (
     <section className="animate-slide-up space-y-8">
@@ -29,19 +27,9 @@ export default function PosterWall({ records }: { records: TicketRecord[] }) {
           .sort((a, b) => (a.watchedDate < b.watchedDate ? 1 : -1));
         return (
           <div key={year}>
-            <div className="mb-3 flex items-center justify-between px-1">
-              <h2 className="text-sm font-bold tabular-nums text-[var(--accent)]">
-                {year}년 <span className="ml-1 text-[var(--muted)]">{list.length}회</span>
-              </h2>
-              <button
-                type="button"
-                onClick={() => makeRecap(year)}
-                disabled={!!making}
-                className="primary-btn text-xs disabled:opacity-50"
-              >
-                {making === year ? "만드는 중..." : `${year} 결산 카드`}
-              </button>
-            </div>
+            <h2 className="mb-3 px-1 text-sm font-bold tabular-nums text-[var(--accent)]">
+              {year}년 <span className="ml-1 text-[var(--muted)]">{list.length}회</span>
+            </h2>
             <div className="grid grid-cols-3 gap-2 md:grid-cols-4 lg:grid-cols-5">
               {list.map((record) => (
                 <PosterTile key={record.id} record={record} />

@@ -133,7 +133,7 @@ export default function TicketbookView() {
         </button>
       </div>
 
-      {/* ─── 포스터 벽 + 연말 결산 카드 ─── */}
+      {/* ─── 포스터 벽 ─── */}
       {tab === "posters" &&
         (records.length ? (
           <PosterWall records={records} />

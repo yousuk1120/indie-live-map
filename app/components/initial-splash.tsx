@@ -26,7 +26,13 @@ export default function InitialSplash() {
     } catch {
       // ignore
     }
+  }, []);
 
+  // 사라지는 타이머는 표시 상태에 묶어 따로 둡니다.
+  // (개발 모드 StrictMode는 effect를 두 번 실행하는데, 위 effect에 타이머를 두면
+  //  두 번째 실행이 "이미 봤음"으로 빠져나가 스플래시가 화면을 영영 덮었습니다)
+  useEffect(() => {
+    if (!mounted) return;
     // LP가 한 바퀴 정도 돈 뒤 부드럽게 사라짐
     const fade = setTimeout(() => setLeaving(true), 1200);
     const remove = setTimeout(() => setMounted(false), 1600);
@@ -34,7 +40,7 @@ export default function InitialSplash() {
       clearTimeout(fade);
       clearTimeout(remove);
     };
-  }, []);
+  }, [mounted]);
 
   if (!mounted) return null;
 
