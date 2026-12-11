@@ -209,6 +209,15 @@ function collectArtistNames(record: ArtistRecord): string[] {
   return out;
 }
 
+// 발송 결과를 공연 문서에 남깁니다 — 결과를 버리면 "알림이 왜 안 왔지?"를 나중에 확인할 길이 없음.
+async function recordPush(eventId: string | undefined, result: NewEventPushResult): Promise<void> {
+  if (!eventId || result.targeted === 0) return;
+  const db = await getAdminDb();
+  await db?.collection("events").doc(eventId)
+    .set({ lastPush: { sent: result.sent, failed: result.failed, targeted: result.targeted, at: new Date().toISOString() } }, { merge: true })
+    .catch(() => {});
+}
+
 // 공연 레코드에서 아티스트 문자열을 만들어 푸시 발송(수집 파이프라인용 편의 함수).
 // artistNames + 날짜별 라인업 아티스트를 합쳐 매칭 정확도를 높입니다. 실패는 삼킵니다.
 export async function notifyNewEventFromRecord(
@@ -219,7 +228,7 @@ export async function notifyNewEventFromRecord(
     if (isPastEvent(record)) return; // 이미 지난 공연은 알리지 않음
     const artists = collectArtistNames(record).join(", ");
     if (!artists.trim()) return;
-    await sendNewEventPush({ title: record.title, artists, eventId });
+    await recordPush(eventId, await sendNewEventPush({ title: record.title, artists, eventId }));
   } catch (error) {
     console.warn("[push-new-event] 새 공연 푸시 실패(무시):", error);
   }
@@ -238,7 +247,7 @@ export async function notifyMergedEventNewArtists(
     const beforeKeys = new Set(collectArtistNames(before).map(normalizeArtistKey));
     const newNames = collectArtistNames(after).filter((n) => !beforeKeys.has(normalizeArtistKey(n)));
     if (newNames.length === 0) return;
-    await sendNewEventPush({ title: after.title, artists: newNames.join(", "), eventId });
+    await recordPush(eventId, await sendNewEventPush({ title: after.title, artists: newNames.join(", "), eventId }));
   } catch (error) {
     console.warn("[push-new-event] 병합 신규 아티스트 푸시 실패(무시):", error);
   }
