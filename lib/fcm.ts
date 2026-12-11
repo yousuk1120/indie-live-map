@@ -26,8 +26,61 @@ const PUBLIC_CONFIG = {
 
 export type PushPermission = "default" | "granted" | "denied" | "unsupported";
 
+// ─── 안드로이드 앱(android-app/, Capacitor) 안에서 열린 경우 ───
+// 웹푸시는 크롬 알림 설정·절전에 막혀 폰에 안 뜨는 일이 잦아, 앱에서는 안드로이드 자체 푸시(FCM 네이티브 토큰)를 씁니다.
+// 앱이 이 사이트를 그대로 띄우므로 플러그인은 window.Capacitor로 주입됩니다(웹 번들에 패키지 추가 불필요).
+type NativeListener = { remove: () => Promise<void> };
+type NativePush = {
+  checkPermissions: () => Promise<{ receive: string }>;
+  requestPermissions: () => Promise<{ receive: string }>;
+  register: () => Promise<void>;
+  addListener: (event: string, cb: (arg: any) => void) => Promise<NativeListener>; // eslint-disable-line @typescript-eslint/no-explicit-any
+};
+
+function nativePush(): NativePush | null {
+  if (typeof window === "undefined") return null;
+  const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean; Plugins?: { PushNotifications?: NativePush } } }).Capacitor;
+  return cap?.isNativePlatform?.() ? cap.Plugins?.PushNotifications ?? null : null;
+}
+
+let nativeTapBound = false;
+// 권한 확인(필요하면 요청) → 등록 → 'registration' 이벤트로 토큰 수신. 실패 시 null.
+async function getNativeToken(push: NativePush, ask: boolean): Promise<string | null> {
+  let { receive } = await push.checkPermissions();
+  if (receive !== "granted" && ask) receive = (await push.requestPermissions()).receive;
+  if (receive !== "granted") return null;
+  if (!nativeTapBound) {
+    nativeTapBound = true;
+    // 알림을 눌러 앱이 열리면 해당 공연 페이지로 이동
+    push.addListener("pushNotificationActionPerformed", (action) => {
+      const url = action?.notification?.data?.url;
+      if (typeof url === "string" && url.startsWith("/")) window.location.href = url;
+    });
+  }
+  const handles: Promise<NativeListener>[] = [];
+  const token = await new Promise<string | null>((resolve) => {
+    const timer = setTimeout(() => resolve(null), 10000);
+    handles.push(push.addListener("registration", (t) => { clearTimeout(timer); resolve(t?.value || null); }));
+    handles.push(push.addListener("registrationError", () => { clearTimeout(timer); resolve(null); }));
+    push.register().catch(() => { clearTimeout(timer); resolve(null); });
+  });
+  // 호출마다 리스너가 쌓이지 않게 정리
+  for (const h of handles) h.then((l) => l.remove()).catch(() => {});
+  return token;
+}
+
+async function saveNativeToken(token: string, favoriteKeys: string[]) {
+  ensureCloudAuth();
+  await waitForUid();
+  const prev = getStoredToken();
+  if (prev && prev !== token) await deleteDoc(doc(db, "pushSubscriptions", prev)).catch(() => {});
+  await writeSubscription(token, favoriteKeys);
+  setStoredToken(token);
+}
+
 // 브라우저가 웹 푸시를 지원하는가 (iOS는 16.4+ 홈 화면 추가 시에만 지원)
 export function isPushSupported(): boolean {
+  if (nativePush()) return true;
   return (
     typeof window !== "undefined" &&
     "serviceWorker" in navigator &&
@@ -37,6 +90,7 @@ export function isPushSupported(): boolean {
 }
 
 export function getPermission(): PushPermission {
+  if (nativePush()) return getStoredToken() ? "granted" : "default";
   if (!isPushSupported()) return "unsupported";
   return Notification.permission as PushPermission;
 }
@@ -98,6 +152,13 @@ async function writeSubscription(token: string, favoriteKeys: string[]) {
 
 // 푸시 활성화: 권한 요청 → 토큰 발급 → 구독 문서 저장. 발급된 토큰 반환(실패 시 null).
 export async function enablePush(favoriteKeys: string[]): Promise<{ ok: boolean; message: string }> {
+  const native = nativePush();
+  if (native) {
+    const token = await getNativeToken(native, true).catch(() => null);
+    if (!token) return { ok: false, message: "알림 권한이 꺼져 있어요. 휴대폰 설정 → 애플리케이션 → 라이브클럽맵 → 알림을 켜 주세요." };
+    await saveNativeToken(token, favoriteKeys);
+    return { ok: true, message: "알림이 켜졌어요! 관심 아티스트의 새 공연이 등록되면 알려드릴게요." };
+  }
   if (!isPushSupported()) {
     return { ok: false, message: "이 브라우저는 웹 푸시를 지원하지 않습니다. (iOS는 홈 화면에 앱을 추가한 뒤 사용 가능)" };
   }
@@ -168,6 +229,17 @@ export async function disablePush(): Promise<void> {
 //    여기서 매 로드마다 getToken 으로 최신 토큰을 받아 죽은 토큰을 교체해 자가 치유한다.
 //    getToken 은 유효 토큰이 있으면 그대로, 회전됐으면 새 토큰을 돌려주므로 비용은 저렴하다.
 export async function refreshSubscriptionFavorites(favoriteKeys: string[]): Promise<void> {
+  // 안드로이드 앱: 알림이 앱의 존재 이유라 시작할 때 바로 등록(안드로이드 12 이하는 권한 팝업 없이 허용됨)
+  const native = nativePush();
+  if (native) {
+    try {
+      const token = await getNativeToken(native, true);
+      if (token) await saveNativeToken(token, favoriteKeys);
+    } catch (error) {
+      console.warn("앱 푸시 토큰 갱신 실패:", error);
+    }
+    return;
+  }
   if (getPermission() !== "granted") return; // 권한 없으면 토큰 요청 금지(프롬프트 유발 방지)
   if (!VAPID_KEY) return;
   try {

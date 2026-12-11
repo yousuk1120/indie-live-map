@@ -1,0 +1,12 @@
+{
+  "appId": "com.indielivemap.app",
+  "appName": "라이브클럽맵",
+  "webDir": "www",
+  "server": {
+    "url": "https://indie-live-map.vercel.app",
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "PushNotifications": { "presentationOptions": ["badge", "sound", "alert"] }
+  }
+}

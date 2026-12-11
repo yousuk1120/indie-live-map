@@ -1,0 +1,17 @@
+{
+  "name": "indie-live-map-android",
+  "private": true,
+  "description": "라이브클럽맵 안드로이드 앱 껍데기 — 프로덕션 사이트를 띄우고 알림은 안드로이드 자체 푸시(FCM)로 받습니다.",
+  "scripts": {
+    "sync": "cap sync android",
+    "build:apk": "cap sync android && cd android && gradlew.bat assembleRelease"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.0"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/core": "^9.2.0",
+    "@capacitor/push-notifications": "^9.0.2"
+  }
+}
