@@ -64,8 +64,9 @@ export function getPlatform(): { standalone: boolean; ios: boolean; android: boo
 }
 
 // 하이드레이션 안전한 앱(APK) 여부 — 서버/첫 렌더는 false
+const noopSubscribe = () => () => {};
 export function useIsNativeApp(): boolean {
-  return useSyncExternalStore(() => () => {}, isNativeApp, () => false);
+  return useSyncExternalStore(noopSubscribe, isNativeApp, () => false);
 }
 
 // 설치 상태를 구독하는 훅. canInstall=네이티브 프롬프트 사용 가능.
@@ -79,6 +80,9 @@ export function useInstall() {
     };
   }, []);
 
-  const { standalone, ios, android } = getPlatform();
+  // 서버·첫 렌더는 false, 하이드레이션 뒤 실제 값 — 렌더 중 UA를 직접 읽으면 서버 HTML과 달라 하이드레이션 오류
+  const standalone = useSyncExternalStore(noopSubscribe, () => getPlatform().standalone, () => false);
+  const ios = useSyncExternalStore(noopSubscribe, () => getPlatform().ios, () => false);
+  const android = useSyncExternalStore(noopSubscribe, () => getPlatform().android, () => false);
   return { canInstall: !!deferred, installed, standalone, ios, android, triggerInstall };
 }

@@ -24,6 +24,7 @@ import {
   disablePush,
 } from "@/lib/fcm";
 import { isNativeApp } from "@/lib/native-app";
+import { auth } from "@/lib/firebase/auth";
 
 const FONT_SIZE_OPTIONS: { value: FontSize; preview: string }[] = [
   { value: "small", preview: "가" },
@@ -257,7 +258,91 @@ function AccountSection() {
           {message}
         </p>
       )}
+
+      {(native || isLinked) && <TransferBox native={native} />}
     </section>
+  );
+}
+
+// 웹(Google 로그인) ↔ 안드로이드 앱 기록 옮기기 — 웹에서 코드 받기, 앱에서 코드 입력 (/api/transfer)
+function TransferBox({ native }: { native: boolean }) {
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+
+  const call = async (payload: object) => {
+    const token = await auth.currentUser?.getIdToken();
+    const res = await fetch("/api/transfer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token || ""}` },
+      body: JSON.stringify(payload),
+    });
+    return (await res.json().catch(() => ({ ok: false, error: "서버 응답 오류" }))) as {
+      ok: boolean; code?: string; message?: string; error?: string; expiresInMinutes?: number;
+    };
+  };
+
+  const handleCreate = async () => {
+    setBusy(true);
+    setMessage("");
+    try {
+      const r = await call({ action: "create" });
+      if (r.ok && r.code) setCode(r.code);
+      else setMessage(r.error || "코드를 만들지 못했어요.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClaim = async () => {
+    setBusy(true);
+    setMessage("");
+    try {
+      const r = await call({ action: "claim", code });
+      setMessage(r.ok ? `${r.message} 잠시 후 새로고침됩니다.` : r.error || "가져오지 못했어요.");
+      // 서버가 내 계정에 복사한 기록을 화면에 불러오려면 재시작(동기화)이 필요
+      if (r.ok) setTimeout(() => window.location.reload(), 1500);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-4 rounded-xl border border-[var(--line)] bg-[var(--panel-2)] px-4 py-3.5">
+      <p className="text-xs font-semibold text-[var(--text)]">
+        {native ? "웹 기록 가져오기" : "안드로이드 앱으로 기록 옮기기"}
+      </p>
+      <p className="mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
+        {native
+          ? "웹사이트에서 Google로 로그인 → 설정 → ‘앱으로 기록 옮기기’에서 받은 코드를 입력하세요."
+          : "코드를 받아 앱의 설정 → ‘웹 기록 가져오기’에 입력하면 관람 기록·저장 공연·관심 아티스트가 앱으로 복사돼요."}
+      </p>
+      {native ? (
+        <div className="mt-3 flex gap-2">
+          <input
+            value={code}
+            onChange={(e) => setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8))}
+            placeholder="코드 8자리"
+            className="min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-sm tracking-widest text-[var(--text)]"
+          />
+          <button
+            type="button"
+            onClick={handleClaim}
+            disabled={busy || code.length !== 8}
+            className="primary-btn shrink-0 text-xs disabled:opacity-50"
+          >
+            {busy ? "가져오는 중..." : "가져오기"}
+          </button>
+        </div>
+      ) : code ? (
+        <p className="mt-3 text-center text-2xl font-bold tracking-[0.3em] text-[var(--accent)]">{code}</p>
+      ) : (
+        <button type="button" onClick={handleCreate} disabled={busy} className="secondary-btn mt-3 text-xs disabled:opacity-50">
+          {busy ? "만드는 중..." : "코드 받기 (10분 유효)"}
+        </button>
+      )}
+      {message && <p className="mt-2 text-[11px] text-[var(--text-secondary)]">{message}</p>}
+    </div>
   );
 }
 
