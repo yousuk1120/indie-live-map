@@ -244,6 +244,7 @@ async function reparseMissedPosts(db: any, FieldValue: any, openai: OpenAI, sinc
 // Vercel Cron Job 또는 외부 스케줄러에서 GET으로 호출합니다.
 // 보안을 위해 CRON_SECRET 과 일치하는 secret 파라미터가 있어야 실행됩니다.
 export async function GET(req: Request) {
+  const startedAt = Date.now();
   const { searchParams } = new URL(req.url);
   const querySecret = searchParams.get("secret");
   const authHeader = req.headers.get("authorization");
@@ -351,7 +352,14 @@ export async function GET(req: Request) {
     let viaGraphCount = 0; // 공식 API로 가져온 계정 수 (나머지는 Apify)
     let graphTokenError = ""; // 공식 API 토큰 만료·무효 시 관리자 알림용
 
-    for (const docSnap of orderedDocs) {
+    let deferredCount = 0; // 시간 예산 초과로 다음 실행에 넘긴 계정 수
+    for (const [i, docSnap] of orderedDocs.entries()) {
+      // 300초 제한에 잘리면 아래 백필·정리·관리자 알림이 통째로 빠지므로, 200초가 넘으면 순회를 멈춥니다.
+      // 남은 계정은 lastFetchedAt이 오래된 순 정렬 덕에 다음 실행에서 먼저 처리됩니다.
+      if (Date.now() - startedAt > 200_000) {
+        deferredCount = orderedDocs.length - i;
+        break;
+      }
       const accountData = docSnap.data();
       const accountId = docSnap.id;
       const accountName = accountData.accountName;
@@ -521,7 +529,7 @@ export async function GET(req: Request) {
       ]);
     }
 
-    const summary = `${sourcesSnap.size}개 계정 순회 완료(공식 API ${viaGraphCount}개). 자동 발행 ${autoPublishCount}건, 병합 ${mergedCount}건, 승인 대기 ${newCandidateCount}건, 정보 부족 생략 ${skippedCount}건, 포스터 백필 ${backfilledPosters}건, 요청 알림 ${notifiedRequests}건.`;
+    const summary = `${sourcesSnap.size}개 계정 순회 완료(공식 API ${viaGraphCount}개${deferredCount ? `, 시간 초과로 ${deferredCount}개는 다음 실행으로` : ""}). 자동 발행 ${autoPublishCount}건, 병합 ${mergedCount}건, 승인 대기 ${newCandidateCount}건, 정보 부족 생략 ${skippedCount}건, 포스터 백필 ${backfilledPosters}건, 요청 알림 ${notifiedRequests}건.`;
     console.log(`[CRON] ${summary}`);
 
     return NextResponse.json({
