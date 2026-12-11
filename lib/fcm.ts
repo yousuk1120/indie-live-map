@@ -46,6 +46,23 @@ async function nativePush(): Promise<NativePush | null> {
   return PushNotifications as unknown as NativePush;
 }
 
+// 앱의 알림 설정 화면 열기(android-app의 AppSettingsPlugin). 예전 APK엔 없을 수 있어 실패해도 false.
+type AppSettings = { openNotificationSettings: () => Promise<void> };
+let appSettings: AppSettings | null = null;
+export async function openAppNotificationSettings(): Promise<boolean> {
+  if (!isNativeApp()) return false;
+  try {
+    if (!appSettings) {
+      const { registerPlugin } = await import("@capacitor/core");
+      appSettings = registerPlugin<AppSettings>("AppSettings");
+    }
+    await appSettings.openNotificationSettings();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 let nativeTapBound = false;
 // 권한 확인(필요하면 요청) → 등록 → 'registration' 이벤트로 토큰 수신. 실패 시 null.
 async function getNativeToken(push: NativePush, ask: boolean): Promise<string | null> {
@@ -154,11 +171,23 @@ async function writeSubscription(token: string, favoriteKeys: string[]) {
 }
 
 // 푸시 활성화: 권한 요청 → 토큰 발급 → 구독 문서 저장. 발급된 토큰 반환(실패 시 null).
-export async function enablePush(favoriteKeys: string[]): Promise<{ ok: boolean; message: string }> {
+// openSettingsIfOff: 앱에서 알림 권한이 꺼져 있으면 앱 알림 설정 화면으로 바로 보냄(설정에서 돌아올 때 재확인용 호출은 false)
+export async function enablePush(
+  favoriteKeys: string[],
+  { openSettingsIfOff = true }: { openSettingsIfOff?: boolean } = {}
+): Promise<{ ok: boolean; message: string }> {
   const native = await nativePush();
   if (native) {
     const token = await getNativeToken(native, true).catch(() => null);
-    if (!token) return { ok: false, message: "알림 권한이 꺼져 있어요. 휴대폰 설정 → 애플리케이션 → 라이브클럽맵 → 알림을 켜 주세요." };
+    if (!token) {
+      const opened = openSettingsIfOff && (await openAppNotificationSettings());
+      return {
+        ok: false,
+        message: opened
+          ? "알림 설정 화면에서 ‘알림 허용’을 켜고 돌아오면 자동으로 켜져요."
+          : "알림 권한이 꺼져 있어요. 휴대폰 설정 → 애플리케이션 → 라이브클럽맵 → 알림을 켜 주세요.",
+      };
+    }
     await saveNativeToken(token, favoriteKeys);
     return { ok: true, message: "알림이 켜졌어요! 관심 아티스트의 새 공연이 등록되면 알려드릴게요." };
   }

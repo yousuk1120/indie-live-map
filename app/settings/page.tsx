@@ -23,6 +23,7 @@ import {
   enablePush,
   disablePush,
 } from "@/lib/fcm";
+import { isNativeApp } from "@/lib/native-app";
 
 const FONT_SIZE_OPTIONS: { value: FontSize; preview: string }[] = [
   { value: "small", preview: "가" },
@@ -370,6 +371,21 @@ function PushSection({ favorites }: { favorites: string[] }) {
     // 권한이 허용 상태이고 토큰이 있을 때만 '켜짐'으로 — 상태 불일치(나갔다 오면 바뀜) 방지
     setEnabled(!!getStoredToken() && perm === "granted");
   }, []);
+
+  // 앱: 알림 설정 화면에서 켜고 돌아오면 자동으로 다시 등록(설정 화면을 또 열지는 않음)
+  useEffect(() => {
+    const onVisible = async () => {
+      if (document.visibilityState !== "visible" || !isNativeApp() || getStoredToken()) return;
+      const result = await enablePush(favorites.map(normalizeArtistKey), { openSettingsIfOff: false });
+      if (result.ok) {
+        setPermission("granted");
+        setEnabled(true);
+        setMessage(result.message);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [favorites]);
 
   const handleToggle = async () => {
     if (busy) return; // 처리 중 중복 클릭 방지 (랙·깜빡임 방지)
