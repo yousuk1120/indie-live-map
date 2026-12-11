@@ -138,6 +138,8 @@ export async function sendEventPushToFavoriters(input: FavoriterPushInput): Prom
       notification: { title, body },
       data: { url, title, body, tag },
       webpush: {
+        // 기본(normal)은 안드로이드 절전(Doze) 중 지연·누락됨 → 새 공연·리마인더는 즉시 전달 요청
+        headers: { Urgency: "high", TTL: "86400" },
         fcmOptions: { link: url },
         notification: { icon: "/icons/icon-192.png", badge: "/icons/icon-192.png" },
       },
