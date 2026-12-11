@@ -18,7 +18,8 @@ const raw = fs.readFileSync(envPath, "utf8");
 const env = Object.fromEntries(
   raw.split(/\r?\n/).map((l) => l.match(/^([A-Z0-9_]+)=(.*)$/)).filter(Boolean).map((m) => [m[1], m[2].replace(/^"|"$/g, "")])
 );
-for (const k of ["META_APP_ID", "META_APP_SECRET", "IG_SHORT_TOKEN"]) {
+// 시크릿을 못 구하면(휴대폰에서 잘림) 탐색기의 "액세스 토큰 연장"으로 받은 장기 토큰을 IG_SHORT_TOKEN에 넣고 시크릿은 비워 둡니다.
+for (const k of ["IG_SHORT_TOKEN"]) {
   if (!env[k]) throw new Error(`.env.local에 ${k}가 없습니다`);
 }
 
@@ -31,10 +32,12 @@ const get = async (url) => {
 };
 const mask = (t) => `${t.slice(0, 6)}…(${t.length}자)`;
 
-const long = await get(
-  `${G}/oauth/access_token?grant_type=fb_exchange_token&client_id=${env.META_APP_ID}` +
-    `&client_secret=${env.META_APP_SECRET}&fb_exchange_token=${encodeURIComponent(env.IG_SHORT_TOKEN)}`
-);
+const long = env.META_APP_SECRET
+  ? await get(
+      `${G}/oauth/access_token?grant_type=fb_exchange_token&client_id=${env.META_APP_ID}` +
+        `&client_secret=${env.META_APP_SECRET}&fb_exchange_token=${encodeURIComponent(env.IG_SHORT_TOKEN)}`
+    )
+  : { access_token: env.IG_SHORT_TOKEN }; // 이미 연장된 장기 토큰
 console.log("장기 사용자 토큰:", mask(long.access_token));
 
 const pages = await get(
