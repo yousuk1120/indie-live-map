@@ -81,6 +81,8 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  // 앱(APK) 다운로드는 캐시하지 않고 브라우저 다운로드에 맡김
+  if (url.pathname.startsWith("/download/")) return;
 
   // 페이지 탐색: 네트워크 우선, 오프라인 시 캐시 폴백
   if (request.mode === "navigate") {

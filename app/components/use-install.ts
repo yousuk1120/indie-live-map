@@ -7,7 +7,11 @@
 // (= 클라이언트 번들 실행 시점) window 리스너를 달아 이벤트를 전역에 저장합니다.
 // 배너·설정 페이지가 같은 상태를 공유하므로, 배너를 닫아도 설정에서 항상 설치할 수 있습니다.
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { isNativeApp } from "@/lib/native-app";
+
+// 안드로이드 앱(APK) 다운로드 주소 — public/download/livemap.apk
+export const APK_URL = "/download/livemap.apk";
 
 type BeforeInstallPromptEvent = Event & {
   prompt: () => Promise<void>;
@@ -47,13 +51,21 @@ export async function triggerInstall(): Promise<"accepted" | "dismissed" | "unav
   }
 }
 
-export function getPlatform(): { standalone: boolean; ios: boolean } {
-  if (typeof window === "undefined") return { standalone: false, ios: false };
+export function getPlatform(): { standalone: boolean; ios: boolean; android: boolean } {
+  if (typeof window === "undefined") return { standalone: false, ios: false, android: false };
+  // 안드로이드 앱(APK) 안이면 이미 앱으로 실행 중 — 설치 배너·안내를 띄우지 않음
   const standalone =
+    isNativeApp() ||
     window.matchMedia?.("(display-mode: standalone)").matches ||
     (window.navigator as unknown as { standalone?: boolean }).standalone === true;
   const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
-  return { standalone, ios };
+  const android = /android/i.test(navigator.userAgent);
+  return { standalone, ios, android };
+}
+
+// 하이드레이션 안전한 앱(APK) 여부 — 서버/첫 렌더는 false
+export function useIsNativeApp(): boolean {
+  return useSyncExternalStore(() => () => {}, isNativeApp, () => false);
 }
 
 // 설치 상태를 구독하는 훅. canInstall=네이티브 프롬프트 사용 가능.
@@ -67,6 +79,6 @@ export function useInstall() {
     };
   }, []);
 
-  const { standalone, ios } = getPlatform();
-  return { canInstall: !!deferred, installed, standalone, ios, triggerInstall };
+  const { standalone, ios, android } = getPlatform();
+  return { canInstall: !!deferred, installed, standalone, ios, android, triggerInstall };
 }

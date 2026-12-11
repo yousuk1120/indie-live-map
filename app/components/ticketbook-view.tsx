@@ -9,11 +9,14 @@ import { formatSchedule, normalizeDate } from "@/lib/events";
 import { useTicketbook, type TicketRecord } from "@/lib/ticketbook";
 import { EventListRow } from "./event-cards";
 import PosterWall from "./poster-wall";
+import { useIsNativeApp } from "./use-install";
 
 export default function TicketbookView() {
   const { saved, records, syncState, userEmail, linkWithGoogle } = useTicketbook();
   const [tab, setTab] = useState<"upcoming" | "history" | "posters">("upcoming");
   const [linking, setLinking] = useState(false);
+  // 앱(APK) 안에선 구글 로그인이 막히므로 로그인 없이 이 폰의 개인 기록으로 씀
+  const native = useIsNativeApp();
 
   const handleLink = async () => {
     setLinking(true);
@@ -54,7 +57,7 @@ export default function TicketbookView() {
 
   // 로그인(Google 연결) 전에는 저장/관람기록을 보여주지 않고 로그인 안내만 표시
   // (훅 호출 뒤에 둬야 로그인 전후로 훅 개수가 바뀌지 않음)
-  if (syncState !== "linked") {
+  if (syncState !== "linked" && !native) {
     return <TicketbookLoginGate onLink={handleLink} linking={linking} />;
   }
 
@@ -62,7 +65,7 @@ export default function TicketbookView() {
     <>
       {/* ─── 동기화 상태 ─── */}
       <section className="mb-4 animate-fade-in">
-        {syncState === "linked" ? (
+        {native && syncState !== "linked" ? null : syncState === "linked" ? (
           <div className="flex items-center justify-between rounded-2xl border border-[var(--line)] bg-[var(--panel)] px-4 py-3">
             <div className="flex items-center gap-2">
               <span className="live-dot" />

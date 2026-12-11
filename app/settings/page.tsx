@@ -15,7 +15,7 @@ import { useArtistPrefs, normalizeArtistKey } from "@/lib/artist-prefs";
 import { submitArtistRequest, useMyArtistRequests, type MyArtistRequest } from "@/lib/artist-requests";
 import { useKnownArtistKeys } from "@/lib/known-artists";
 import { useTicketbook } from "@/lib/ticketbook";
-import { useInstall } from "../components/use-install";
+import { APK_URL, useInstall, useIsNativeApp } from "../components/use-install";
 import {
   isPushSupported,
   getPermission,
@@ -171,6 +171,7 @@ function AccountSection() {
   const [message, setMessage] = useState("");
 
   const isLinked = syncState === "linked";
+  const native = useIsNativeApp();
 
   const handleLogin = async () => {
     setBusy(true);
@@ -210,7 +211,12 @@ function AccountSection() {
         <strong className="text-[var(--text-secondary)]"> 앱을 지웠다 다시 깔거나 기기를 바꿔도</strong> 그대로 복원됩니다.
       </p>
 
-      {isLinked ? (
+      {native && !isLinked ? (
+        <p className="rounded-xl border border-[var(--line)] bg-[var(--panel-2)] px-4 py-3 text-xs text-[var(--text-secondary)]">
+          앱에서는 로그인 없이 <strong className="text-[var(--text)]">이 폰의 개인 기록</strong>으로 저장돼요.
+          앱을 지우면 기록도 사라지니 주의하세요.
+        </p>
+      ) : isLinked ? (
         <div className="flex flex-col gap-3 rounded-xl border border-[var(--line)] bg-[var(--panel-2)] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
           <div className="min-w-0">
             <p className="text-xs font-semibold text-[var(--text)]">Google 계정으로 로그인됨</p>
@@ -255,7 +261,7 @@ function AccountSection() {
 }
 
 function InstallSection() {
-  const { canInstall, standalone, ios, triggerInstall } = useInstall();
+  const { canInstall, standalone, ios, android, triggerInstall } = useInstall();
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -288,8 +294,24 @@ function InstallSection() {
         </p>
       ) : (
         <>
-          {/* 안드로이드/데스크톱: 네이티브 프롬프트 사용 가능하면 바로 설치 버튼 */}
-          {canInstall && (
+          {/* 안드로이드: 진짜 앱(APK) 다운로드 — 알림이 크롬 설정·절전에 막히지 않음 */}
+          {android && (
+            <>
+              <a
+                href={APK_URL}
+                className="mb-3 flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-br from-[var(--accent)] to-[var(--accent-deep)] px-5 text-sm font-bold text-white transition-all active:scale-[0.98]"
+              >
+                안드로이드 앱 다운로드
+              </a>
+              <p className="rounded-xl border border-[var(--line)] bg-[var(--panel-2)] px-4 py-3 text-xs text-[var(--text-secondary)]">
+                받은 파일을 열고 <strong className="text-[var(--text)]">‘출처를 알 수 없는 앱 허용’</strong>을 켠 뒤 설치하세요.
+                플레이 프로텍트 경고가 나오면 <strong className="text-[var(--text)]">‘무시하고 설치’</strong>를 누르면 됩니다.
+              </p>
+            </>
+          )}
+
+          {/* 데스크톱: 네이티브 프롬프트 사용 가능하면 바로 설치 버튼 */}
+          {!android && canInstall && (
             <button
               type="button"
               onClick={handleInstall}
@@ -301,7 +323,7 @@ function InstallSection() {
           )}
 
           {/* iOS: 항상 수동 안내 (beforeinstallprompt 미지원) */}
-          {ios ? (
+          {android ? null : ios ? (
             <ol className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--panel-2)] px-4 py-3 text-xs text-[var(--text-secondary)]">
               <li>1. Safari 하단의 <strong className="text-[var(--text)]">공유 버튼</strong>(□↑)을 누릅니다.</li>
               <li>2. 메뉴에서 <strong className="text-[var(--text)]">‘홈 화면에 추가’</strong>를 선택합니다.</li>

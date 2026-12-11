@@ -10,10 +10,10 @@
 // 닫기(X)는 현재 화면에서만 숨기며, 다시 방문/새로고침하면 또 노출됩니다.
 
 import { useEffect, useState } from "react";
-import { useInstall } from "./use-install";
+import { APK_URL, useInstall } from "./use-install";
 
 export default function InstallPrompt() {
-  const { canInstall, standalone, triggerInstall } = useInstall();
+  const { canInstall, standalone, android, triggerInstall } = useInstall();
   const [dismissed, setDismissed] = useState(false);
   const [note, setNote] = useState("");
   // 마운트 후에만 노출 — standalone 여부는 클라이언트에서만 알 수 있어,
@@ -22,6 +22,11 @@ export default function InstallPrompt() {
   useEffect(() => setMounted(true), []);
 
   const handleInstall = async () => {
+    // 안드로이드는 홈 화면 추가(PWA) 대신 진짜 앱(APK)을 받게 함 — 알림이 크롬 설정에 막히지 않음
+    if (android) {
+      window.location.href = APK_URL;
+      return;
+    }
     const result = await triggerInstall();
     if (result === "accepted") {
       setDismissed(true);
@@ -47,14 +52,16 @@ export default function InstallPrompt() {
           </div>
           <div className="min-w-0 flex-1">
             <p className="text-sm font-bold text-[var(--text)]">앱으로 설치하기</p>
-            <p className="truncate text-xs text-[var(--muted)]">홈 화면에 추가하면 앱처럼 빠르게 열려요</p>
+            <p className="truncate text-xs text-[var(--muted)]">
+              {android ? "안드로이드 앱으로 받으면 새 공연 알림이 확실히 와요" : "홈 화면에 추가하면 앱처럼 빠르게 열려요"}
+            </p>
           </div>
           <button
             type="button"
             onClick={handleInstall}
             className="shrink-0 rounded-xl bg-gradient-to-br from-[var(--accent)] to-[var(--accent-deep)] px-4 py-2.5 text-xs font-bold text-white transition-all active:scale-95"
           >
-            {canInstall ? "설치" : "앱 다운로드"}
+            {android ? "앱 다운로드" : canInstall ? "설치" : "앱 다운로드"}
           </button>
           <button
             type="button"
