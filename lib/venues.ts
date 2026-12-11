@@ -33,6 +33,10 @@ const VENUE_ALIAS_GROUPS: string[][] = [
   ["송도달빛축제공원", "songdo moonlight festival park", "songdo moonlight festival park incheon", "달빛축제공원"],
   ["난지한강공원", "nanji hangang park", "난지 한강공원"],
   ["올림픽공원", "olympic park", "올림픽 공원"],
+  // 영문↔한글 표기가 갈려 같은 공연이 두 번 등록됐던 곳(2026-12-12: 이승윤 KINTEX HALL 10↔킨텍스, RED POINT↔레드포인트)
+  ["킨텍스", "kintex", "킨텍스 제1전시장", "킨텍스 제2전시장"], // "KINTEX HALL 10"은 접두 매칭으로 킨텍스
+  ["레드포인트", "red point", "redpoint", "신당동 레드포인트", "신당동 red point"],
+  ["후케즈", "hukez", "문래동 후케즈", "hukez (후케즈)"],
 ];
 
 const ALIAS_LOOKUP: Map<string, string> = (() => {
