@@ -7,19 +7,31 @@
 // 단, 시크릿 모드·iOS Safari·Firefox는 브라우저가 PWA 설치(beforeinstallprompt)를
 // 지원/허용하지 않아 설치창이 뜨지 않습니다. 이때는 안내 문구만 노출됩니다.
 //
-// 닫기(X)는 현재 화면에서만 숨기며, 다시 방문/새로고침하면 또 노출됩니다.
+// 닫기(X)를 누르면 7일 동안 다시 띄우지 않습니다. 공연 상세 화면은 하단 고정 바와 겹쳐서 띄우지 않습니다.
 
 import { useEffect, useState } from "react";
+import { usePathname } from "next/navigation";
 import { APK_URL, useInstall } from "./use-install";
+
+const DISMISS_KEY = "indieLive.installDismissedUntil";
 
 export default function InstallPrompt() {
   const { canInstall, standalone, android, triggerInstall } = useInstall();
+  const pathname = usePathname();
   const [dismissed, setDismissed] = useState(false);
   const [note, setNote] = useState("");
   // 마운트 후에만 노출 — standalone 여부는 클라이언트에서만 알 수 있어,
   // 서버/초기 렌더(둘 다 null)와 일치시켜 하이드레이션 불일치를 막습니다.
   const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []);
+  useEffect(() => {
+    setMounted(true);
+    const until = Number(localStorage.getItem(DISMISS_KEY) || 0);
+    if (until > Date.now()) setDismissed(true);
+  }, []);
+  const dismiss = () => {
+    localStorage.setItem(DISMISS_KEY, String(Date.now() + 7 * 24 * 60 * 60 * 1000));
+    setDismissed(true);
+  };
 
   const handleInstall = async () => {
     // 안드로이드는 홈 화면 추가(PWA) 대신 진짜 앱(APK)을 받게 함 — 알림이 크롬 설정에 막히지 않음
@@ -38,7 +50,7 @@ export default function InstallPrompt() {
   };
 
   // 앱(standalone)에선 숨김. 웹사이트에선 항상 노출.
-  if (!mounted || standalone || dismissed) return null;
+  if (!mounted || standalone || dismissed || pathname.startsWith("/events/")) return null;
 
   return (
     <div
@@ -65,7 +77,7 @@ export default function InstallPrompt() {
           </button>
           <button
             type="button"
-            onClick={() => setDismissed(true)}
+            onClick={dismiss}
             aria-label="닫기"
             className="shrink-0 rounded-lg p-1.5 text-[var(--muted)] transition-colors hover:text-[var(--text)]"
           >

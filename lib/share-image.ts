@@ -138,7 +138,7 @@ export async function shareEventImage(event: EventItem): Promise<void> {
   drawTrackedText(ctx, "WHEN", 88, y, 7);
   ctx.fillStyle = "#e0e0e0";
   ctx.font = `600 42px ${font}`;
-  ctx.fillText(`${formatSchedule(event)}${event.time ? ` · ${event.time}` : ""}`, 88, y + 60);
+  ctx.fillText(formatSchedule(event), 88, y + 60);
   y += 150;
 
   // 장소

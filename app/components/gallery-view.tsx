@@ -14,6 +14,7 @@ import {
   getDaysUntil,
   kstToday,
   daysFromKstToday,
+  proxiedImage,
 } from "@/lib/events";
 import { useTicketbook } from "@/lib/ticketbook";
 import { useArtistPrefs } from "@/lib/artist-prefs";
@@ -49,9 +50,7 @@ function PosterCard({ event, index }: { event: EventItem; index: number }) {
   const daysTag = getDaysUntil(event);
   const saved = isSaved(event.id);
   const hasFavorite = eventHasFavorite(event);
-  const poster = event.posterUrl
-    ? (event.posterUrl.startsWith("http") ? `/api/proxy-image?url=${encodeURIComponent(event.posterUrl)}` : event.posterUrl)
-    : null;
+  const poster = proxiedImage(event.posterUrl, 640) || null;
   const showImg = poster && !imgError;
 
   return (

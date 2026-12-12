@@ -5,12 +5,8 @@
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { TicketRecord } from "@/lib/ticketbook";
+import { proxiedImage } from "@/lib/events";
 
-// 외부 포스터는 같은 출처 프록시로 (비공개 Blob 인증)
-function posterSrc(url?: string): string {
-  if (!url) return "";
-  return url.startsWith("http") ? `/api/proxy-image?url=${encodeURIComponent(url)}` : url;
-}
 
 export default function PosterWall({ records }: { records: TicketRecord[] }) {
   // 관람 기록이 있는 연도들(최신순)
@@ -45,7 +41,7 @@ export default function PosterWall({ records }: { records: TicketRecord[] }) {
 function PosterTile({ record }: { record: TicketRecord }) {
   const router = useRouter();
   const [imgError, setImgError] = useState(false);
-  const src = posterSrc(record.posterUrl);
+  const src = proxiedImage(record.posterUrl, 320);
 
   return (
     <button

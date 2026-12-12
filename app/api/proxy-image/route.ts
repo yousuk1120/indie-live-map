@@ -1,4 +1,8 @@
 import { NextResponse } from "next/server";
+import sharp from "sharp";
+
+// 목록 카드는 원본(최대 3000px·수 MB) 대신 줄인 사본을 받습니다. 캐시 키 폭증을 막으려고 폭은 정해진 값만
+const ALLOWED_WIDTHS = new Set([320, 640, 1080]);
 
 // 실제 DB(2026-12-06 조회)의 포스터 주소: Vercel Blob 598건 + 인스타 CDN 4건. 저장 경로(lib/poster.ts)의 Firebase Storage 포함
 const ALLOWED_HOST_SUFFIXES = [
@@ -11,6 +15,7 @@ const ALLOWED_HOST_SUFFIXES = [
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const url = searchParams.get("url");
+  const width = Number(searchParams.get("w")) || 0;
 
   if (!url) {
     return new NextResponse("Missing url parameter", { status: 400 });
@@ -55,11 +60,21 @@ export async function GET(request: Request) {
     if (!contentType.startsWith("image/") || contentType.includes("svg")) {
       return new NextResponse("Not an image", { status: 415 });
     }
-    const arrayBuffer = await response.arrayBuffer();
+    const original = Buffer.from(await response.arrayBuffer());
+    let body: Buffer = original;
+    let outType = contentType;
+    if (ALLOWED_WIDTHS.has(width)) {
+      try {
+        body = await sharp(original).rotate().resize({ width, withoutEnlargement: true }).webp({ quality: 78 }).toBuffer();
+        outType = "image/webp";
+      } catch (e) {
+        console.error("Proxy image resize failed, serving original:", e);
+      }
+    }
 
-    return new NextResponse(arrayBuffer, {
+    return new NextResponse(new Uint8Array(body), {
       headers: {
-        "Content-Type": contentType,
+        "Content-Type": outType,
         "Cache-Control": "public, max-age=31536000, immutable", // 1년 캐시
       },
     });

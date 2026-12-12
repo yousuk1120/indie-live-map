@@ -26,6 +26,13 @@ export type EventItem = {
   dayLineups?: DayLineup[]; // 날짜별 라인업 (페스티벌)
 };
 
+// 외부 포스터는 같은 출처 프록시로(비공개 Blob 인증). width를 주면 그 폭으로 줄인 webp
+export function proxiedImage(url: string | undefined, width?: 320 | 640 | 1080): string {
+  if (!url) return "";
+  if (!url.startsWith("http")) return url;
+  return `/api/proxy-image?url=${encodeURIComponent(url)}${width ? `&w=${width}` : ""}`;
+}
+
 export function toText(value: unknown): string {
   if (value == null) return "";
   if (typeof value === "string") return value.trim();
@@ -224,7 +231,7 @@ export function formatSchedule(event: EventItem) {
   if (endDate && endDate > date) {
     const sameYear = endDate.slice(0, 4) === date.slice(0, 4);
     const endLabel = formatDateLabel(endDate, !sameYear);
-    if (endLabel) return `${startLabel} ~ ${endLabel}`;
+    if (endLabel) return `${startLabel} ~ ${endLabel}${event.time ? ` · ${event.time}` : ""}`;
   }
 
   return `${startLabel}${event.time ? ` · ${event.time}` : ""}`;

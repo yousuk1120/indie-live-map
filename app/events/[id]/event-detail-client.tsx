@@ -13,6 +13,7 @@ import {
   formatPriceLines,
   getInstagramLink,
   toText,
+  proxiedImage,
 } from "@/lib/events";
 import { splitArtists } from "@/lib/event-merge";
 import { venueGroupKey } from "@/lib/venues";
@@ -94,7 +95,7 @@ export default function EventDetailClient({ event }: { event: EventItem }) {
   const venueSlug = venueGroupKey(event.venueName);
 
   return (
-    <main className="relative min-h-screen overflow-x-clip bg-[var(--bg)] px-4 pb-32 pt-8 text-[var(--text)] md:px-8 md:pt-10">
+    <main className="relative min-h-screen overflow-x-clip bg-[var(--bg)] px-4 pb-48 pt-8 text-[var(--text)] md:px-8 md:pb-32 md:pt-10">
       <div aria-hidden className="bg-aurora" />
 
       {showTimetable && timetableUrl && (
@@ -115,7 +116,7 @@ export default function EventDetailClient({ event }: { event: EventItem }) {
               title="크게 보기"
             >
               <img
-                src={timetableUrl.startsWith('http') ? `/api/proxy-image?url=${encodeURIComponent(timetableUrl)}` : timetableUrl}
+                src={proxiedImage(timetableUrl, 1080)}
                 alt="공연 포스터"
                 referrerPolicy="no-referrer"
                 className="w-full h-auto object-cover group-hover:scale-105 transition-transform duration-500"
@@ -149,7 +150,7 @@ export default function EventDetailClient({ event }: { event: EventItem }) {
               ) : (
                 <InfoCard label="장소" value={event.venueName || "미정"} />
               )}
-              <InfoCard label="일정" value={`${formatSchedule(event)}${event.time ? ` · ${event.time}` : ""}`} />
+              <InfoCard label="일정" value={formatSchedule(event)} />
               <InfoCard label="티켓" value={priceLines.join("\n") || "정보 없음"} preserveLineBreak />
             </div>
 
@@ -205,6 +206,31 @@ export default function EventDetailClient({ event }: { event: EventItem }) {
           </div>
           </div>
         </section>
+      </div>
+
+      {/* 모바일 하단 고정 바 — 스크롤 끝까지 내리지 않아도 저장·예매로 바로 */}
+      <div
+        className="fixed inset-x-0 z-30 border-t border-[var(--line)] bg-[color-mix(in_srgb,var(--bg)_92%,transparent)] px-4 py-2.5 backdrop-blur-xl md:hidden"
+        style={{ bottom: "calc(4rem + env(safe-area-inset-bottom))" }}
+      >
+        <div className="mx-auto flex max-w-md items-center gap-2">
+          <button
+            type="button"
+            onClick={() => toggleSave(event)}
+            aria-label={saved ? "티켓북 저장 취소" : "티켓북에 저장"}
+            className={`secondary-btn shrink-0 ${saved ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-2)]" : ""}`}
+          >
+            {saved ? "★ 저장됨" : "☆ 저장"}
+          </button>
+          <a
+            href={infoUrl || instagramUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="primary-btn flex-1 justify-center text-center"
+          >
+            {infoUrl ? "예매 / 안내 링크 ↗" : "Instagram에서 보기 ↗"}
+          </a>
+        </div>
       </div>
     </main>
   );
