@@ -16,18 +16,22 @@ import {
 import { isNonOfficialFestivalPost, isPrequelTitle } from "@/lib/official-festivals";
 import { extractScheduleFromPoster } from "@/lib/poster-vision";
 import { canonicalVenueName, venueForAccount } from "@/lib/venues";
-import { persistPosterImage } from "@/lib/poster";
+import { isPersistedUrl, persistPosterImage } from "@/lib/poster";
 import { isKoreanEvent } from "@/lib/events";
 import { notifyNewEventFromRecord, notifyMergedEventNewArtists } from "@/lib/push-new-event";
+
+// Apify 동기 실행 1건의 상한(초). 쿼리 timeout은 Apify 쪽 실행도 끝내 비용이 계속 나가지 않게 합니다.
+export const APIFY_POST_TIMEOUT_SECONDS = 30;
 
 // 인스타 단일 게시물에서 포스터 이미지 URL 추출 (Apify instagram-scraper)
 export async function scrapePosterUrl(instagramUrl: string): Promise<string> {
   if (!instagramUrl || !process.env.APIFY_API_TOKEN) return "";
   try {
     const res = await fetch(
-      `https://api.apify.com/v2/acts/apify~instagram-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}`,
+      `https://api.apify.com/v2/acts/apify~instagram-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}&timeout=${APIFY_POST_TIMEOUT_SECONDS}`,
       {
         method: "POST",
+        signal: AbortSignal.timeout(APIFY_POST_TIMEOUT_SECONDS * 1000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ directUrls: [instagramUrl], resultsType: "details" }),
       }
@@ -141,12 +145,9 @@ export async function processParsedPost(
       instagramUrl: realPost.instaLink || "",
       price: parsedInfo.price,
       // 대표 이미지가 실제 포스터일 때만 사용 (티켓정보/타임테이블/안내카드면 비움 → 잘못된 포스터 방지).
-      // 포스터가 비어 있으면 단일 게시물에서 추가 스크랩 후 영구화 (포스터 없는 공연 방지)
-      posterUrl: parsedInfo.imageIsPoster === false
-        ? ""
-        : await persistPosterImage(
-            realPost.posterUrl || (await scrapePosterUrl(realPost.instaLink)) || ""
-          ),
+      // 여기서는 원본 URL만 두고, 영구 저장은 실제로 이 포스터를 쓰기로 정해진 뒤에 합니다.
+      // (예전엔 여기서 바로 업로드해 생략·병합되는 글마다 안 쓰는 Blob이 쌓여 1GB를 채웠음)
+      posterUrl: parsedInfo.imageIsPoster === false ? "" : realPost.posterUrl || "",
       ticketOpenAt: parsedInfo.ticketOpenAt || "",
       dayLineups: parsedInfo.dayLineups.map((d) => ({
         date: normalizeDateString(d.date),
@@ -215,6 +216,11 @@ export async function processParsedPost(
     // 같은 공연이 이미 등록되어 있으면 → 병합 업데이트 (페스티벌 라인업 추가/수정 자동 반영)
     const matched = existingEvents.find((ev) => isSameConcert(ev, incoming));
 
+    // 포스터가 비어 있으면 단일 게시물에서 추가 스크랩 (포스터 없는 공연 방지)
+    if (!incoming.posterUrl && parsedInfo.imageIsPoster !== false && (matched || incoming.venueName)) {
+      incoming.posterUrl = await scrapePosterUrl(realPost.instaLink);
+    }
+
     // 시작 시각이 캡션에도 기존 공연에도 없으면 포스터 이미지에서 읽어 채움 (시각이 이미지에만 있는 포스터가 많음).
     // 여러 날 이어지는 행사는 날마다 시각이 달라 건너뜀.
     if (!incoming.time && !matched?.time && !incoming.endDate && incoming.posterUrl) {
@@ -225,12 +231,19 @@ export async function processParsedPost(
     if (matched && matched.id) {
       // 병합 전 라인업 스냅샷 — 새로 추가된 아티스트만 알림 대상으로 삼기 위함
       const beforeMerge = { artistNames: matched.artistNames, dayLineups: matched.dayLineups };
-      const merged = mergeConcerts(matched, incoming, { incomingIsOfficial: isOfficialFestival });
+      let merged = mergeConcerts(matched, incoming, { incomingIsOfficial: isOfficialFestival });
+      // 병합 결과가 새 포스터를 채택했을 때(또는 숨긴 공연 복원)만 영구 저장
+      if (incoming.posterUrl && (merged.posterUrl === incoming.posterUrl || (matched as any).posterUnavailable)) {
+        incoming.posterUrl = await persistPosterImage(incoming.posterUrl);
+        // 저장에 실패하면 곧 만료될 인스타 주소로 기존 포스터를 덮지 않음
+        const keepExisting = !isPersistedUrl(incoming.posterUrl) && !!matched.posterUrl;
+        merged = mergeConcerts(matched, keepExisting ? { ...incoming, posterUrl: "" } : incoming, {
+          incomingIsOfficial: isOfficialFestival,
+        });
+      }
       // 재업로드 복원: 원본 삭제로 내려졌던(posterUnavailable) 공연에 새 포스터가 들어오면
       // 숨김 해제 + 새 포스터로 강제 교체(병합은 옛 만료 URL을 유지하므로 덮어씀).
-      const incomingPersisted = /firebasestorage\.googleapis\.com|storage\.googleapis\.com|blob\.vercel-storage\.com/.test(
-        incoming.posterUrl || ""
-      );
+      const incomingPersisted = isPersistedUrl(incoming.posterUrl || "");
       const restoring = (matched as any).posterUnavailable && incomingPersisted;
       await db.collection("events").doc(matched.id).update({
         ...merged,
@@ -247,6 +260,7 @@ export async function processParsedPost(
       return { status: "merged", title: merged.title };
     } else if (incoming.venueName) {
       // ✅ 완전한 정보(제목+날짜+장소) → events에 직접 등록 (자동 발행)
+      incoming.posterUrl = await persistPosterImage(incoming.posterUrl || "");
       const payload = {
         title: incoming.title,
         date: incoming.date,
