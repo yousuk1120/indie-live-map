@@ -8,7 +8,7 @@ export type LatestPost = { instaLink: string; caption: string; posterUrl: string
 
 export type GraphResult =
   | { ok: true; posts: LatestPost[] }
-  | { ok: false; reason: "unconfigured" | "not-found" | "token" | "error"; detail?: string };
+  | { ok: false; reason: "unconfigured" | "not-found" | "token" | "blocked" | "error"; detail?: string };
 
 type GraphMedia = {
   caption?: string;
@@ -30,13 +30,15 @@ export async function fetchLatestPostsViaGraph(username: string, limit = 10): Pr
     `?fields=${encodeURIComponent(fields)}&access_token=${encodeURIComponent(token)}`;
 
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
     const body = await res.json().catch(() => ({}));
     if (!res.ok || body.error) {
       const err = body.error || {};
       const detail = `${res.status} code=${err.code ?? "?"}/${err.error_subcode ?? "?"} ${String(err.message || "").slice(0, 150)}`;
       // 190 = 토큰 만료·무효 → 관리자 알림 대상. 110/100 + 사용자 없음 = 개인 계정·없는 계정 → Apify로.
       if (err.code === 190) return { ok: false, reason: "token", detail };
+      // 200 "API access blocked" = Meta가 앱 자체를 막은 상태 → 모든 계정이 Apify(유료)로 새므로 알림 대상
+      if (err.code === 200) return { ok: false, reason: "blocked", detail };
       if (err.code === 110 || err.code === 100 || /cannot be found|not a business/i.test(err.message || "")) {
         return { ok: false, reason: "not-found", detail };
       }

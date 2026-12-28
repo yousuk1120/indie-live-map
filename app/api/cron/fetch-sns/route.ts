@@ -2,10 +2,11 @@ import { NextResponse } from "next/server";
 import OpenAI from "openai";
 import { buildEventExtractionPrompt, sanitizeParsedEvent } from "@/lib/ai-event-prompt";
 import { type ConcertRecord, normalizeDateString } from "@/lib/event-merge";
-import { persistPosterImage, getLastPersistError } from "@/lib/poster";
+import { persistPosterImage, isPersistedUrl, getLastPersistError } from "@/lib/poster";
 import { fetchLatestPostsViaGraph } from "@/lib/instagram-graph";
 import { sendAdminAlert, notifyPendingArtistRequests } from "@/lib/notify-admin";
 import {
+  APIFY_POST_TIMEOUT_SECONDS,
   scrapePosterUrl,
   extractEventFromPost,
   processParsedPost,
@@ -19,36 +20,79 @@ export const dynamic = "force-dynamic";
 // 계정 수가 늘어도 타임아웃 나지 않도록 (Fluid Compute)
 export const maxDuration = 300;
 
-// 빈 포스터(또는 인스타 만료 URL)인 기존 공연을 스크랩+Blob영구화로 복구합니다.
-// 반환: { filled(Blob저장 성공), scraped(스크랩 성공), targets(대상 수), blobEnv(Blob설정 감지) }
-async function runPosterBackfill(db: any, FieldValue: any, limit: number) {
-  const snap = await db.collection("events").get();
+// 시간 예산(요청 시작 기준). maxDuration 300초에 잘리면 raw_posts 정리·관리자 알림이 통째로 빠집니다.
+// 백필·게시물 처리는 230초 이후 새로 시작하지 않습니다. 1건이 최악의 경우 약 50초
+// (Apify 30초 + 다운로드 10초 + 업로드 10초)라, 250~260초에서 끊으면 300초를 넘길 수 있습니다.
+const ACCOUNT_LOOP_BUDGET_MS = 200_000;
+const WORK_BUDGET_MS = 230_000;
+const POSTER_BACKFILL_LIMIT = 5;
+const TICKET_BACKFILL_LIMIT = 5;
+// 복구에 실패한 공연을 다시 시도하기까지의 간격 (삭제된 게시물에 매번 Apify 비용을 쓰지 않도록)
+const POSTER_BACKFILL_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+
+// 빈 포스터(또는 인스타 만료 URL)인 기존 공연을 스크랩+영구화로 복구합니다. deadline(ms)이 지나면 멈춥니다.
+// 반환: { filled(저장 성공), scraped(Apify 스크랩 성공), attempted(이번에 시도), targets(대상 수), stopped(중단 사유) }
+async function runPosterBackfill(db: any, FieldValue: any, limit: number, deadline: number) {
+  // 실패 시각은 공연 문서가 아니라 별도 문서에 둡니다. firestore.rules가 공연 문서의 필드를 제한해,
+  // 공연에 새 필드를 붙이면 관리자 화면에서 그 공연을 수정할 수 없게 됩니다.
+  const stateRef = db.collection("cron_state").doc("poster_backfill");
+  const [snap, stateSnap] = await Promise.all([db.collection("events").get(), stateRef.get()]);
+  const failedAt: Record<string, number> = Object.fromEntries(
+    Object.entries((stateSnap.data()?.failedAt ?? {}) as Record<string, number>).filter(
+      ([, at]) => Date.now() - at < POSTER_BACKFILL_RETRY_MS
+    )
+  );
   const targets = snap.docs
     .map((d: any) => ({ id: d.id, ...d.data() }))
     .filter((ev: any) => {
       if (ev.posterUnavailable) return false; // 원본 게시물 삭제로 복구 불가 표시 → 재시도 안 함
+      if (failedAt[ev.id]) return false; // 최근 7일 안에 실패 → 건너뜀
       const p = String(ev.posterUrl || "");
       const needs = !p.trim() || /cdninstagram|fbcdn|instagram/.test(p); // 없음 또는 만료위험 인스타 URL
       return needs && String(ev.instagramUrl || "").trim();
     })
+    // 날짜가 늦은(예정) 공연부터
+    .sort((a: any, b: any) => String(b.date || "").localeCompare(String(a.date || "")))
     .slice(0, limit);
 
   let filled = 0;
   let scrapedOk = 0;
+  let attempted = 0;
+  let stopped = "";
   for (const ev of targets) {
-    const scraped = await scrapePosterUrl(ev.instagramUrl);
-    if (scraped) scrapedOk++;
-    const persisted = await persistPosterImage(scraped);
-    // 영구 저장(Firebase Storage / Vercel Blob) URL로 바뀐 경우에만 갱신 (인스타→인스타면 스킵)
-    if (persisted && /firebasestorage\.googleapis\.com|storage\.googleapis\.com|blob\.vercel-storage\.com/.test(persisted)) {
-      await db.collection("events").doc(ev.id).update({ posterUrl: persisted, updatedAt: FieldValue.serverTimestamp() });
+    if (Date.now() > deadline) {
+      stopped = "time";
+      break;
+    }
+    attempted++;
+    // 저장된 인스타 주소가 아직 살아 있으면 그걸로 저장(무료). 안 될 때만 Apify(유료)로 다시 스크랩.
+    let persisted = await persistPosterImage(String(ev.posterUrl || "").trim());
+    if (!isPersistedUrl(persisted) && !getLastPersistError() && Date.now() <= deadline) {
+      const scraped = await scrapePosterUrl(ev.instagramUrl);
+      if (scraped) scrapedOk++;
+      persisted = await persistPosterImage(scraped);
+    }
+    if (isPersistedUrl(persisted)) {
+      await db.collection("events").doc(ev.id).update({
+        posterUrl: persisted,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
       filled++;
+    } else if (getLastPersistError()) {
+      // 저장소 자체가 막힌 상태(용량 초과·정지) → 나머지도 실패하므로 Apify 비용을 쓰지 않고 중단
+      stopped = "storage";
+      break;
+    } else {
+      failedAt[ev.id] = Date.now();
+      await stateRef.set({ failedAt }); // 도중에 끊겨도 같은 공연을 반복하지 않도록 건마다 저장
     }
   }
   return {
     filled,
     scraped: scrapedOk,
+    attempted,
     targets: targets.length,
+    stopped,
     storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET || "(미설정)",
     lastError: getLastPersistError(),
   };
@@ -58,7 +102,7 @@ async function runPosterBackfill(db: any, FieldValue: any, limit: number) {
 // 저장된 캡션(raw_posts)을 강화된 프롬프트로 재파싱해 자동 추출합니다. OpenAI만 사용(거의 무료).
 // 한계: 예매 일시가 '글(캡션)'에 적혀 있을 때만 채워집니다. 예매가 '프로필 링크' 뒤에만 있으면 못 채움.
 // 재시도 방지 플래그(ticketOpenBackfilledAt)로 같은 공연을 매일 재파싱하지 않습니다(비용 보호).
-async function backfillTicketOpen(db: any, FieldValue: any, openai: OpenAI, limit = 10): Promise<number> {
+async function backfillTicketOpen(db: any, FieldValue: any, openai: OpenAI, limit: number, deadline: number): Promise<number> {
   const today = new Date().toISOString().slice(0, 10);
   const snap = await db.collection("events").get();
   const targets = snap.docs
@@ -74,6 +118,7 @@ async function backfillTicketOpen(db: any, FieldValue: any, openai: OpenAI, limi
 
   let filled = 0;
   for (const ev of targets) {
+    if (Date.now() > deadline) break;
     try {
       // 저장된 캡션 우선(무료). 없으면 Apify 단일 게시물로 폴백.
       let caption = "";
@@ -81,8 +126,8 @@ async function backfillTicketOpen(db: any, FieldValue: any, openai: OpenAI, limi
       if (!rp.empty) caption = String(rp.docs[0].data().caption || "");
       if (!caption.trim() && process.env.APIFY_API_TOKEN) {
         const res = await fetch(
-          `https://api.apify.com/v2/acts/apify~instagram-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}`,
-          { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ directUrls: [ev.instagramUrl], resultsType: "details" }) }
+          `https://api.apify.com/v2/acts/apify~instagram-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}&timeout=${APIFY_POST_TIMEOUT_SECONDS}`,
+          { method: "POST", signal: AbortSignal.timeout(APIFY_POST_TIMEOUT_SECONDS * 1000), headers: { "Content-Type": "application/json" }, body: JSON.stringify({ directUrls: [ev.instagramUrl], resultsType: "details" }) }
         );
         if (res.ok) {
           const data = await res.json();
@@ -291,11 +336,15 @@ export async function GET(req: Request) {
     //   GET /api/cron/fetch-sns?secret=...&backfillOnly=1&limit=60
     if (searchParams.get("backfillOnly") === "1") {
       const limit = Math.min(Number(searchParams.get("limit")) || 30, 80);
-      const result = await runPosterBackfill(db, FieldValue, limit);
+      const result = await runPosterBackfill(db, FieldValue, limit, startedAt + WORK_BUDGET_MS);
       return NextResponse.json({ success: true, mode: "backfillOnly", limit, ...result });
     }
 
-    const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    const openai = new OpenAI({
+      apiKey: process.env.OPENAI_API_KEY,
+      timeout: 20_000, // 기본값(10분·재시도 2회)이면 1건만 멈춰도 300초를 넘김
+      maxRetries: 1,
+    });
 
     // 재추출 모드: GET /api/cron/fetch-sns?reparse=1&since=2026-10-01&limit=40 (remaining이 0이 될 때까지 반복 호출)
     if (searchParams.get("reparse") === "1") {
@@ -350,13 +399,13 @@ export async function GET(req: Request) {
     let mergedCount = 0;
     let skippedCount = 0;
     let viaGraphCount = 0; // 공식 API로 가져온 계정 수 (나머지는 Apify)
-    let graphTokenError = ""; // 공식 API 토큰 만료·무효 시 관리자 알림용
+    let graphTokenError = ""; // 공식 API 토큰 만료·무효 또는 앱 차단 시 관리자 알림용
 
     let deferredCount = 0; // 시간 예산 초과로 다음 실행에 넘긴 계정 수
     for (const [i, docSnap] of orderedDocs.entries()) {
-      // 300초 제한에 잘리면 아래 백필·정리·관리자 알림이 통째로 빠지므로, 200초가 넘으면 순회를 멈춥니다.
+      // 200초가 넘으면 순회를 멈추고 백필·정리·알림에 시간을 남깁니다.
       // 남은 계정은 lastFetchedAt이 오래된 순 정렬 덕에 다음 실행에서 먼저 처리됩니다.
-      if (Date.now() - startedAt > 200_000) {
+      if (Date.now() - startedAt > ACCOUNT_LOOP_BUDGET_MS) {
         deferredCount = orderedDocs.length - i;
         break;
       }
@@ -374,13 +423,14 @@ export async function GET(req: Request) {
           realPosts = graph.posts;
           viaGraphCount++;
         } else {
-          if (graph.reason === "token") graphTokenError = graph.detail || "token";
+          if (graph.reason === "token" || graph.reason === "blocked") graphTokenError = graph.detail || graph.reason;
           else if (graph.reason !== "unconfigured") console.log(`[CRON][${accountName}] 공식 API 불가(${graph.reason}) → Apify: ${graph.detail || ""}`);
 
           const apifyRes = await fetch(
-            `https://api.apify.com/v2/acts/apify~instagram-profile-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}`,
+            `https://api.apify.com/v2/acts/apify~instagram-profile-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}&timeout=45`,
             {
               method: "POST",
+              signal: AbortSignal.timeout(45_000),
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 usernames: [accountName],
@@ -442,6 +492,7 @@ export async function GET(req: Request) {
         const src: SourceCtx = { accountId, accountName, category: accountData.category || "" };
         const parsedList = await Promise.all(newPosts.map((p) => extractEventFromPost(openai, p, accountName)));
         for (let i = 0; i < newPosts.length; i++) {
+          if (Date.now() - startedAt > WORK_BUDGET_MS) break; // 남은 게시물은 다음 방문 때 처리
           const post = newPosts[i];
           const rawRef = db.collection("raw_posts").doc();
           const r = await processParsedPost(db, FieldValue, openai, existingEvents, src, post, rawRef.id, parsedList[i]);
@@ -466,18 +517,21 @@ export async function GET(req: Request) {
       }
     }
 
-    // [백필] 빈/만료(인스타 URL) 포스터를 Blob로 영구 복구 (실행당 최대 18건).
+    // [백필] 빈/만료(인스타 URL) 포스터를 영구 복구.
     let backfilledPosters = 0;
+    let posterStorageError = "";
     try {
-      backfilledPosters = (await runPosterBackfill(db, FieldValue, 18)).filled;
+      const backfill = await runPosterBackfill(db, FieldValue, POSTER_BACKFILL_LIMIT, startedAt + WORK_BUDGET_MS);
+      backfilledPosters = backfill.filled;
+      if (backfill.stopped === "storage") posterStorageError = backfill.lastError;
       if (backfilledPosters > 0) console.log(`[CRON] 포스터 백필 ${backfilledPosters}건 완료`);
     } catch (backfillError) {
       console.warn("[CRON] 포스터 백필 실패 (무시하고 계속):", backfillError);
     }
 
-    // [백필] 예매 오픈 일시 자동 추출 — 저장 캡션 재파싱(실행당 최대 10건, OpenAI만)
+    // [백필] 예매 오픈 일시 자동 추출 — 저장 캡션 재파싱(캡션이 없으면 공연당 1회만 Apify)
     try {
-      const n = await backfillTicketOpen(db, FieldValue, openai, 10);
+      const n = await backfillTicketOpen(db, FieldValue, openai, TICKET_BACKFILL_LIMIT, startedAt + WORK_BUDGET_MS);
       if (n > 0) console.log(`[CRON] 예매오픈 백필 ${n}건 완료`);
     } catch (e) {
       console.warn("[CRON] 예매오픈 백필 실패 (무시하고 계속):", e);
@@ -491,9 +545,9 @@ export async function GET(req: Request) {
         .where("fetchedAt", "<", cutoff)
         .limit(200)
         .get();
-      for (const oldDoc of oldPosts.docs) {
-        await oldDoc.ref.delete();
-      }
+      const batch = db.batch();
+      for (const oldDoc of oldPosts.docs) batch.delete(oldDoc.ref);
+      await batch.commit();
       if (oldPosts.size > 0) console.log(`[CRON] 오래된 raw_posts ${oldPosts.size}건 정리 완료`);
     } catch (cleanupError) {
       console.warn("[CRON] raw_posts 정리 실패 (무시하고 계속):", cleanupError);
@@ -521,15 +575,24 @@ export async function GET(req: Request) {
       );
     }
 
-    // [알림] 공식 API 토큰이 만료·무효면 이번 실행은 전부 Apify(유료)로 대체됨 → 재발급 필요
-    if (graphTokenError) {
-      await sendAdminAlert("🔑 인스타 공식 API 토큰 오류 — Apify(유료)로 대체 수집 중", [
-        `오류: ${graphTokenError}`,
-        "토큰 재발급: node scripts/ig-graph-setup.mjs 실행 후 Vercel env IG_GRAPH_TOKEN 교체·재배포",
+    // [알림] 포스터 저장소가 막히면 새 공연 포스터가 며칠 뒤 사라지므로 바로 알림
+    if (posterStorageError) {
+      await sendAdminAlert("🖼️ 포스터 저장 실패 — 저장소 용량·상태 확인 필요", [
+        `오류: ${posterStorageError}`,
+        "Vercel → Storage → lcm-posters 상태 확인. 안 쓰는 파일 정리: node scripts/clean-blobs.js",
       ]);
     }
 
-    const summary = `${sourcesSnap.size}개 계정 순회 완료(공식 API ${viaGraphCount}개${deferredCount ? `, 시간 초과로 ${deferredCount}개는 다음 실행으로` : ""}). 자동 발행 ${autoPublishCount}건, 병합 ${mergedCount}건, 승인 대기 ${newCandidateCount}건, 정보 부족 생략 ${skippedCount}건, 포스터 백필 ${backfilledPosters}건, 요청 알림 ${notifiedRequests}건.`;
+    // [알림] 공식 API 토큰이 만료·무효이거나 앱이 차단되면 이번 실행은 전부 Apify(유료)로 대체됨 → 재발급 필요
+    if (graphTokenError) {
+      await sendAdminAlert("🔑 인스타 공식 API 오류 — Apify(유료)로 대체 수집 중", [
+        `오류: ${graphTokenError}`,
+        "API access blocked(code 200)면 Meta 개발자 콘솔에서 앱 제한 상태부터 확인하세요.",
+        "토큰 만료(code 190)면 재발급: node scripts/ig-graph-setup.mjs 실행 후 Vercel env IG_GRAPH_TOKEN 교체·재배포",
+      ]);
+    }
+
+    const summary = `${sourcesSnap.size}개 계정 순회 완료(공식 API ${viaGraphCount}개${deferredCount ? `, 시간 초과로 ${deferredCount}개는 다음 실행으로` : ""}, 소요 ${Math.round((Date.now() - startedAt) / 1000)}초). 자동 발행 ${autoPublishCount}건, 병합 ${mergedCount}건, 승인 대기 ${newCandidateCount}건, 정보 부족 생략 ${skippedCount}건, 포스터 백필 ${backfilledPosters}건, 요청 알림 ${notifiedRequests}건.`;
     console.log(`[CRON] ${summary}`);
 
     return NextResponse.json({
