@@ -58,7 +58,7 @@ async function main() {
     try {
       let dataUrl;
       try {
-        dataUrl = await fetchImageAsDataUrl(ev.posterUrl, env.BLOB_READ_WRITE_TOKEN);
+        dataUrl = await fetchImageAsDataUrl(ev.posterUrl, env);
       } catch (e) {
         console.log(`  ⚠️ ${tag} 포스터 다운로드 실패(${e.message}) → 스킵`);
         continue;

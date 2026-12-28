@@ -2,7 +2,9 @@ import { NextResponse } from "next/server";
 import OpenAI from "openai";
 import { buildEventExtractionPrompt, sanitizeParsedEvent } from "@/lib/ai-event-prompt";
 import { type ConcertRecord, normalizeDateString } from "@/lib/event-merge";
-import { persistPosterImage, isPersistedUrl, getLastPersistError } from "@/lib/poster";
+import { persistPosterImage, isPersistedUrl, isBlobUrl, copyBlobPosterToR2, getLastPersistError } from "@/lib/poster";
+import { isR2Configured } from "@/lib/r2";
+import { kstToday } from "@/lib/events";
 import { fetchLatestPostsViaGraph } from "@/lib/instagram-graph";
 import { sendAdminAlert, notifyPendingArtistRequests } from "@/lib/notify-admin";
 import {
@@ -26,9 +28,39 @@ export const maxDuration = 300;
 const ACCOUNT_LOOP_BUDGET_MS = 200_000;
 const WORK_BUDGET_MS = 230_000;
 const POSTER_BACKFILL_LIMIT = 5;
+const BLOB_COPY_LIMIT = 100; // 실행당 Vercel Blob → R2로 옮길 포스터 수
 const TICKET_BACKFILL_LIMIT = 5;
 // 복구에 실패한 공연을 다시 시도하기까지의 간격 (삭제된 게시물에 매번 Apify 비용을 쓰지 않도록)
 const POSTER_BACKFILL_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+
+// 예전 저장소(Vercel Blob)에 남은 포스터를 R2로 옮깁니다. 스토어가 정지돼 있으면 3건 연속 실패 후 멈추고,
+// 정지가 풀린 뒤의 실행에서 자동으로 이어집니다. 예전 파일은 지우지 않습니다(북마크·관람 기록이 같은 주소를 씀).
+async function copyBlobPosters(events: any[], FieldValue: any, deadline: number) {
+  let copied = 0;
+  let failedInRow = 0;
+  for (const doc of events.slice(0, BLOB_COPY_LIMIT)) {
+    if (Date.now() > deadline || failedInRow >= 3) break;
+    let posterUrl: string;
+    try {
+      posterUrl = await copyBlobPosterToR2(String(doc.data().posterUrl));
+    } catch (e) {
+      return { copied, blobReadable: true, storageError: e instanceof Error ? e.message : String(e) };
+    }
+    if (!posterUrl) {
+      failedInRow++;
+      continue;
+    }
+    failedInRow = 0;
+    try {
+      // 그 사이 관리자가 수정한 공연은 덮어쓰지 않고 다음 실행으로 넘김
+      await doc.ref.update({ posterUrl, updatedAt: FieldValue.serverTimestamp() }, { lastUpdateTime: doc.updateTime });
+      copied++;
+    } catch (e) {
+      console.warn(`[CRON] 포스터 이전 건너뜀(${doc.id}):`, e);
+    }
+  }
+  return { copied, blobReadable: failedInRow === 0 || (copied > 0 && failedInRow < 3), storageError: "" };
+}
 
 // 빈 포스터(또는 인스타 만료 URL)인 기존 공연을 스크랩+영구화로 복구합니다. deadline(ms)이 지나면 멈춥니다.
 // 반환: { filled(저장 성공), scraped(Apify 스크랩 성공), attempted(이번에 시도), targets(대상 수), stopped(중단 사유) }
@@ -42,13 +74,26 @@ async function runPosterBackfill(db: any, FieldValue: any, limit: number, deadli
       ([, at]) => Date.now() - at < POSTER_BACKFILL_RETRY_MS
     )
   );
+
+  const byDateDesc = (a: any, b: any) => String(b.data().date || "").localeCompare(String(a.data().date || ""));
+  const blobDocs = isR2Configured()
+    ? snap.docs.filter((d: any) => isBlobUrl(String(d.data().posterUrl || "")) && !d.data().posterUnavailable).sort(byDateDesc)
+    : [];
+  const { copied, blobReadable, storageError } = await copyBlobPosters(blobDocs, FieldValue, deadline);
+  if (blobDocs.length > 0) console.log(`[CRON] Blob → R2 이전 ${copied}건 (대상 ${blobDocs.length}건, Blob 읽기 ${blobReadable ? "가능" : "불가"})`);
+  if (storageError) return { filled: 0, copied, scraped: 0, attempted: 0, targets: 0, stopped: "storage", lastError: storageError };
+  // Blob을 못 읽는 동안에는 예정 공연만 인스타에서 다시 받음(Apify 유료). 공식 포스터로 잠근 공연은
+  // 게시물 이미지와 포스터가 다를 수 있어 제외하고, 나머지는 Blob이 풀릴 때까지 기다립니다.
+  const refetchFromInsta = (ev: any) =>
+    !blobReadable && !ev.posterLocked && isBlobUrl(String(ev.posterUrl || "")) && String(ev.endDate || ev.date || "") >= kstToday();
+
   const targets = snap.docs
     .map((d: any) => ({ id: d.id, ...d.data() }))
     .filter((ev: any) => {
       if (ev.posterUnavailable) return false; // 원본 게시물 삭제로 복구 불가 표시 → 재시도 안 함
       if (failedAt[ev.id]) return false; // 최근 7일 안에 실패 → 건너뜀
       const p = String(ev.posterUrl || "");
-      const needs = !p.trim() || /cdninstagram|fbcdn|instagram/.test(p); // 없음 또는 만료위험 인스타 URL
+      const needs = !p.trim() || /cdninstagram|fbcdn|instagram/.test(p) || refetchFromInsta(ev); // 없음 또는 만료위험 인스타 URL
       return needs && String(ev.instagramUrl || "").trim();
     })
     // 날짜가 늦은(예정) 공연부터
@@ -66,7 +111,9 @@ async function runPosterBackfill(db: any, FieldValue: any, limit: number, deadli
     }
     attempted++;
     // 저장된 인스타 주소가 아직 살아 있으면 그걸로 저장(무료). 안 될 때만 Apify(유료)로 다시 스크랩.
-    let persisted = await persistPosterImage(String(ev.posterUrl || "").trim());
+    const current = String(ev.posterUrl || "").trim();
+    // Blob 주소는 위에서 이미 못 읽는 것을 확인했으므로 바로 다시 스크랩
+    let persisted = await persistPosterImage(isR2Configured() && isBlobUrl(current) ? "" : current);
     if (!isPersistedUrl(persisted) && !getLastPersistError() && Date.now() <= deadline) {
       const scraped = await scrapePosterUrl(ev.instagramUrl);
       if (scraped) scrapedOk++;
@@ -89,6 +136,7 @@ async function runPosterBackfill(db: any, FieldValue: any, limit: number, deadli
   }
   return {
     filled,
+    copied,
     scraped: scrapedOk,
     attempted,
     targets: targets.length,
@@ -579,7 +627,9 @@ export async function GET(req: Request) {
     if (posterStorageError) {
       await sendAdminAlert("🖼️ 포스터 저장 실패 — 저장소 용량·상태 확인 필요", [
         `오류: ${posterStorageError}`,
-        "Vercel → Storage → lcm-posters 상태 확인. 안 쓰는 파일 정리: node scripts/clean-blobs.js",
+        isR2Configured()
+          ? "Cloudflare → R2에서 버킷·API 토큰 상태와 Vercel의 R2_* 환경변수를 확인하세요."
+          : "R2_* 환경변수가 없어 예전 저장소(Vercel Blob)를 쓰고 있어요. Vercel 환경변수에 R2 값을 넣어 주세요.",
       ]);
     }
 

@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import sharp from "sharp";
+import { fetchPosterImage, isBlobUrl } from "@/lib/poster";
+import { isOwnR2Url } from "@/lib/r2";
 
 // 목록 카드는 원본(최대 3000px·수 MB) 대신 줄인 사본을 받습니다. 캐시 키 폭증을 막으려고 폭은 정해진 값만
 const ALLOWED_WIDTHS = new Set([320, 640, 1080]);
@@ -30,8 +32,8 @@ export async function GET(request: Request) {
   } catch {
     return new NextResponse("Invalid url", { status: 400 });
   }
-  const isBlob = host.endsWith(".blob.vercel-storage.com");
-  if (!isBlob && !ALLOWED_HOST_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`))) {
+  // R2는 우리 버킷의 posters/ 주소만 허용 (다른 버킷에 우리 키로 서명하지 않음)
+  if (!isBlobUrl(url) && !isOwnR2Url(url) && !ALLOWED_HOST_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`))) {
     return new NextResponse("Host not allowed", { status: 403 });
   }
 
@@ -42,14 +44,7 @@ export async function GET(request: Request) {
       "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     };
 
-    // 기존 비공개(private)로 저장된 Vercel Blob 포스터 호환을 위해 헤더 추가
-    if (isBlob && process.env.BLOB_READ_WRITE_TOKEN) {
-      fetchHeaders["Authorization"] = `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`;
-    }
-
-    const response = await fetch(url, {
-      headers: fetchHeaders,
-    });
+    const response = await fetchPosterImage(url, fetchHeaders);
 
     if (!response.ok) {
       return new NextResponse("Failed to fetch image", { status: response.status });
