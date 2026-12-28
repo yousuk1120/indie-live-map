@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:rules": "npx -y firebase-tools@15.40.0 emulators:exec --only firestore --project demo-rules \"node --test scripts/check-firestore-rules.mjs\""
   },
   "dependencies": {
     "@capacitor/core": "^9.2.0",

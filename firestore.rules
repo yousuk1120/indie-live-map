@@ -25,15 +25,20 @@ service cloud.firestore {
         || (data[field] is string && data[field].size() <= maxLen);
     }
 
-    // 공연 문서 스키마 검증: 허용된 필드만, 타입과 길이 제한 강제
+    // 클라이언트(관리자 화면)가 쓸 수 있는 공연 필드.
+    // 서버(Admin SDK)만 쓰는 필드(posterLocked, lastPush, *NotifiedAt 등)는 여기에 넣지 않습니다.
+    function onlyClientEventFields(keys) {
+      return keys.hasOnly([
+        'title', 'date', 'endDate', 'time', 'venueName', 'artistNames',
+        'sourceUrl', 'instagramUrl', 'price', 'posterUrl', 'timetableImageUrl',
+        'ticketOpenAt', 'dayLineups', 'createdAt', 'updatedAt', 'autoPublished'
+      ]);
+    }
+
+    // 공연 문서 값 검증: 타입과 길이 제한 강제
     function isValidEvent() {
       let d = request.resource.data;
-      return d.keys().hasOnly([
-          'title', 'date', 'endDate', 'time', 'venueName', 'artistNames',
-          'sourceUrl', 'instagramUrl', 'price', 'posterUrl', 'timetableImageUrl',
-          'ticketOpenAt', 'dayLineups', 'createdAt', 'updatedAt', 'autoPublished'
-        ])
-        && d.title is string
+      return d.title is string
         && d.title.size() > 0
         && d.title.size() <= 300
         && isOptionalString(d, 'date', 60)
@@ -58,7 +63,12 @@ service cloud.firestore {
     // ─────────────────────────────────────────
     match /events/{eventId} {
       allow read: if true;
-      allow create, update: if isAdmin() && isValidEvent();
+      allow create: if isAdmin() && isValidEvent()
+        && onlyClientEventFields(request.resource.data.keys());
+      // update의 request.resource.data는 병합된 전체 문서라 서버 전용 필드도 들어 있습니다.
+      // 그래서 전체 키가 아니라 이번에 추가·변경·삭제된 키만 검사합니다.
+      allow update: if isAdmin() && isValidEvent()
+        && onlyClientEventFields(request.resource.data.diff(resource.data).affectedKeys());
       allow delete: if isAdmin();
     }
 
