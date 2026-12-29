@@ -58,9 +58,12 @@ export async function putToR2(key: string, data: Buffer, contentType: string, ti
   const url = c.baseUrl + key;
   let reason: string;
   try {
-    const res = await c.client.fetch(url, {
+    // client.fetch로 바로 보내면 본문이 스트림이 되어 Content-Length가 빠지고 R2가 411로 거부함.
+    // 서명만 받고, 본문은 바이트 그대로 넘겨 길이가 붙게 합니다.
+    const signed = await c.client.sign(url, { method: "PUT", headers: { "Content-Type": contentType } });
+    const res = await fetch(url, {
       method: "PUT",
-      headers: { "Content-Type": contentType },
+      headers: signed.headers,
       body: new Uint8Array(data),
       signal: AbortSignal.timeout(timeoutMs),
     });

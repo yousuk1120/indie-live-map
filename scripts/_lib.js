@@ -137,7 +137,9 @@ async function persistToBlob(env, url) {
   const r2 = r2Config(env);
   if (r2) {
     const target = `${r2.baseUrl}posters/${crypto.randomUUID()}.jpg`;
-    const put = await r2.client.fetch(target, { method: "PUT", headers: { "Content-Type": contentType }, body: data });
+    // 서명만 받고 본문은 바이트로 직접 보냄 (client.fetch는 Content-Length가 빠져 R2가 411로 거부)
+    const signed = await r2.client.sign(target, { method: "PUT", headers: { "Content-Type": contentType } });
+    const put = await fetch(target, { method: "PUT", headers: signed.headers, body: data });
     if (!put.ok) throw new Error(`R2 업로드 실패 ${put.status}`);
     return target;
   }
