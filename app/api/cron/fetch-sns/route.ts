@@ -625,6 +625,7 @@ export async function GET(req: Request) {
 
     // [알림] 포스터 저장소가 막히면 새 공연 포스터가 며칠 뒤 사라지므로 바로 알림
     if (posterStorageError) {
+      console.error("[CRON] 포스터 저장소 오류:", posterStorageError);
       await sendAdminAlert("🖼️ 포스터 저장 실패 — 저장소 용량·상태 확인 필요", [
         `오류: ${posterStorageError}`,
         isR2Configured()
