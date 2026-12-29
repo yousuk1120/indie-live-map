@@ -35,17 +35,18 @@ async function main() {
   const snap = await db.collection("events").get();
   const evs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 
-  let blob = 0, insta = 0, empty = 0, other = 0;
+  let r2 = 0, blob = 0, insta = 0, empty = 0, other = 0;
   for (const e of evs) {
     const p = String(e.posterUrl || "").trim();
     if (!p) empty++;
+    else if (p.includes(".r2.cloudflarestorage.com")) r2++;
     else if (p.includes(".blob.vercel-storage.com")) blob++;
     else if (/cdninstagram|fbcdn|instagram/.test(p)) insta++;
     else other++;
   }
 
   console.log(`총 events: ${evs.length}`);
-  console.log(`포스터 — Blob영구: ${blob}, 인스타(만료위험): ${insta}, 없음: ${empty}, 기타: ${other}`);
+  console.log(`포스터 — R2: ${r2}, Blob(이전 대상): ${blob}, 인스타(만료위험): ${insta}, 없음: ${empty}, 기타: ${other}`);
 
   // 공연장 미정
   const noVenue = evs.filter((e) => !String(e.venueName || "").trim());

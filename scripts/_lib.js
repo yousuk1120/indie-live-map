@@ -1,4 +1,4 @@
-// 스크립트 공용 헬퍼: env 로더 / Firebase Admin / Apify 스크랩 / Blob 영구화.
+// 스크립트 공용 헬퍼: env 로더 / Firebase Admin / Apify 스크랩 / 포스터 영구화(R2, 미설정 시 Vercel Blob).
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
@@ -34,7 +34,8 @@ function isPersistedUrl(url) {
   return (
     url.includes("firebasestorage.googleapis.com") ||
     url.includes("storage.googleapis.com") ||
-    url.includes(".blob.vercel-storage.com")
+    url.includes(".blob.vercel-storage.com") ||
+    url.includes(".r2.cloudflarestorage.com")
   );
 }
 
@@ -85,10 +86,28 @@ async function scrapeProfilePosts(env, username, limit = 12) {
   }));
 }
 
+// R2 버킷 접속 정보 (lib/r2.ts와 동일). 환경변수가 없으면 null.
+function r2Config(env) {
+  if (!env.R2_ACCOUNT_ID || !env.R2_ACCESS_KEY_ID || !env.R2_SECRET_ACCESS_KEY || !env.R2_BUCKET) return null;
+  const { AwsClient } = require("aws4fetch");
+  return {
+    baseUrl: `https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${env.R2_BUCKET}/`,
+    client: new AwsClient({
+      accessKeyId: env.R2_ACCESS_KEY_ID,
+      secretAccessKey: env.R2_SECRET_ACCESS_KEY,
+      service: "s3",
+      region: "auto",
+      retries: 1,
+    }),
+  };
+}
+
 // 이미지 URL을 내려받아 base64 data URL로 변환 (OpenAI 비전에 직접 전달용).
 // 인스타 CDN URL은 OpenAI 서버가 직접 다운로드하지 못하므로 우리가 받아서 인라인으로 넘깁니다.
-// 비공개(private) Vercel Blob 포스터는 BLOB 토큰으로 인증해야 받을 수 있습니다.
-async function fetchImageAsDataUrl(url, blobToken) {
+// 비공개 포스터는 인증이 필요합니다: Vercel Blob은 BLOB 토큰, R2는 서명.
+async function fetchImageAsDataUrl(url, env = {}) {
+  const blobToken = env.BLOB_READ_WRITE_TOKEN;
+  const r2 = r2Config(env);
   const headers = {
     "User-Agent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -97,14 +116,14 @@ async function fetchImageAsDataUrl(url, blobToken) {
   if (blobToken && url.includes("blob.vercel-storage.com")) {
     headers["Authorization"] = `Bearer ${blobToken}`;
   }
-  const res = await fetch(url, { headers });
+  const res = r2 && url.startsWith(r2.baseUrl) ? await r2.client.fetch(url) : await fetch(url, { headers });
   if (!res.ok) throw new Error(`이미지 다운로드 실패 ${res.status}`);
   const buf = Buffer.from(await res.arrayBuffer());
   const contentType = res.headers.get("content-type") || "image/jpeg";
   return `data:${contentType};base64,${buf.toString("base64")}`;
 }
 
-// 이미지 URL → Vercel Blob 영구화 (access: public). poster.ts와 동일 정책.
+// 이미지 URL → R2 영구화 (R2 미설정 시 Vercel Blob). poster.ts와 동일 정책.
 // 실패하면 빈 문자열 반환(원본 URL은 만료되므로 영구 URL이 아니면 의미 없음).
 async function persistToBlob(env, url) {
   if (!url) return "";
@@ -115,6 +134,13 @@ async function persistToBlob(env, url) {
   if (data.length === 0) throw new Error("이미지 0바이트");
   if (data.length > 8 * 1024 * 1024) throw new Error("이미지 8MB 초과");
   const contentType = res.headers.get("content-type") || "image/jpeg";
+  const r2 = r2Config(env);
+  if (r2) {
+    const target = `${r2.baseUrl}posters/${crypto.randomUUID()}.jpg`;
+    const put = await r2.client.fetch(target, { method: "PUT", headers: { "Content-Type": contentType }, body: data });
+    if (!put.ok) throw new Error(`R2 업로드 실패 ${put.status}`);
+    return target;
+  }
   if (!env.BLOB_READ_WRITE_TOKEN) throw new Error("BLOB_READ_WRITE_TOKEN 미설정");
   const { put } = require("@vercel/blob");
   // 스토어가 private 설정이므로 access: "private" (poster.ts와 동일). 표시는 /api/proxy-image가 토큰으로 서빙.

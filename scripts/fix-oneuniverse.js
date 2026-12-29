@@ -80,7 +80,7 @@ async function main() {
   // 4) 공식 포스터 Blob 영구화
   console.log(`공식 포스터 영구화 중 (게시물 ${idx}, ${chosenPost.instaLink})...`);
   const persisted = await persistToBlob(env, chosenPost.displayUrl);
-  if (!persisted || !/blob\.vercel-storage\.com|firebasestorage/.test(persisted)) {
+  if (!persisted || !/r2\.cloudflarestorage\.com|blob\.vercel-storage\.com|firebasestorage/.test(persisted)) {
     console.log("⚠️ 포스터 영구화 실패 — 중단 (포스터 교체 안 함)");
     return;
   }

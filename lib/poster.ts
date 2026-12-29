@@ -1,8 +1,9 @@
-// 포스터 이미지 영구화 (서버 전용) — Firebase Storage에 저장.
+// 포스터 이미지 영구화 (서버 전용) — Cloudflare R2에 저장.
 //
-// 인스타그램 CDN 이미지는 서명된 임시 URL이라 며칠 뒤 만료됩니다.
-// Firebase Storage(기존 서비스계정 자격증명으로 동작 — 별도 토큰 불필요)에 복사해
-// 영구 다운로드 URL로 바꿉니다. 설정/업로드 실패 시 원본 URL을 그대로 반환합니다.
+// 인스타그램 CDN 이미지는 서명된 임시 URL이라 며칠 뒤 만료됩니다. R2에 복사해 만료되지 않는 주소로
+// 바꿉니다. 설정/업로드 실패 시 원본 URL을 그대로 반환합니다.
+// R2 환경변수가 없으면 예전 방식(Firebase Storage → Vercel Blob)으로 저장합니다.
+import { getFromR2, isOwnR2Url, isR2Configured, putToR2 } from "@/lib/r2";
 
 let _lastError = "";
 export function getLastPersistError(): string {
@@ -30,8 +31,46 @@ export function isPersistedUrl(url: string): boolean {
   return (
     url.includes("firebasestorage.googleapis.com") ||
     url.includes("storage.googleapis.com") ||
-    url.includes(".blob.vercel-storage.com")
+    url.includes(".blob.vercel-storage.com") ||
+    url.includes(".r2.cloudflarestorage.com")
   );
+}
+
+export function isBlobUrl(url: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return protocol === "https:" && hostname.endsWith(".blob.vercel-storage.com");
+  } catch {
+    return false;
+  }
+}
+
+// 포스터 이미지를 내려받습니다. 비공개 저장소(R2, Vercel Blob)는 각자의 키로 인증합니다.
+export async function fetchPosterImage(url: string, headers: Record<string, string> = {}): Promise<Response> {
+  if (isOwnR2Url(url)) return getFromR2(url, DOWNLOAD_TIMEOUT_MS);
+  const blobToken = process.env.BLOB_READ_WRITE_TOKEN;
+  return fetch(url, {
+    headers: isBlobUrl(url) && blobToken ? { ...headers, Authorization: `Bearer ${blobToken}` } : headers,
+    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+  });
+}
+
+// Vercel Blob에 있던 포스터를 R2로 복사하고 새 주소를 돌려줍니다.
+// 원본을 못 읽으면(스토어 정지 등) 빈 문자열, R2 저장에 실패하면 예외.
+export async function copyBlobPosterToR2(url: string): Promise<string> {
+  let original: Buffer;
+  let originalType: string;
+  try {
+    const res = await fetchPosterImage(url);
+    originalType = res.headers.get("content-type") || "image/jpeg";
+    if (!res.ok || !originalType.startsWith("image/")) return "";
+    original = Buffer.from(await res.arrayBuffer());
+  } catch {
+    return "";
+  }
+  if (original.length === 0) return "";
+  const { data, contentType, ext } = await compressPoster(original, originalType);
+  return putToR2(`posters/${crypto.randomUUID()}.${ext}`, data, contentType, UPLOAD_TIMEOUT_MS);
 }
 
 export async function persistPosterImage(url: string): Promise<string> {
@@ -56,6 +95,17 @@ export async function persistPosterImage(url: string): Promise<string> {
 
     const { data, contentType, ext } = await compressPoster(original, originalType);
 
+    if (isR2Configured()) {
+      try {
+        return await putToR2(`posters/${crypto.randomUUID()}.${ext}`, data, contentType, UPLOAD_TIMEOUT_MS);
+      } catch (e) {
+        _lastError = String((e as { message?: string })?.message || e).slice(0, 200);
+        console.warn("[poster] R2 저장 실패 (원본 URL 유지):", _lastError);
+        return url;
+      }
+    }
+
+    // ── 여기부터 R2 미설정 시의 예전 방식 ──
     // 1순위: Firebase Storage (기존 서비스계정 자격증명 — 토큰 불필요).
     const { getAdminStorageBucket, candidateBucketNames } = await import("@/lib/firebase/admin");
     for (const name of candidateBucketNames()) {

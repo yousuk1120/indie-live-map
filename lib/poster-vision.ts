@@ -9,6 +9,7 @@
 
 import type OpenAI from "openai";
 import { normalizeDateString } from "./event-merge";
+import { fetchPosterImage } from "./poster";
 
 export type PosterSchedule = { date: string; endDate: string; venue: string; time: string };
 
@@ -18,16 +19,10 @@ const EMPTY: PosterSchedule = { date: "", endDate: "", venue: "", time: "" };
 // 직접 못 받으므로 우리 서버가 받아서 인라인으로 넘깁니다.
 async function fetchAsDataUrl(url: string): Promise<string> {
   try {
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        // 영구화된 포스터는 비공개 Vercel Blob이라 토큰 없이는 403 (/api/proxy-image와 같은 방식)
-        ...(url.includes(".blob.vercel-storage.com") && process.env.BLOB_READ_WRITE_TOKEN
-          ? { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` }
-          : {}),
-      },
+    const res = await fetchPosterImage(url, {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     });
     if (!res.ok) return "";
     const buf = Buffer.from(await res.arrayBuffer());

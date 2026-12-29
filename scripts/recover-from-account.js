@@ -68,7 +68,7 @@ ${list}
     const post = withImg[pick.index];
     try {
       const persisted = await persistToBlob(env, post.displayUrl);
-      if (!persisted || !/blob\.vercel-storage\.com|firebasestorage/.test(persisted)) {
+      if (!persisted || !/r2\.cloudflarestorage\.com|blob\.vercel-storage\.com|firebasestorage/.test(persisted)) {
         console.log(`   ⚠️ 영구화 실패`); continue;
       }
       await db.collection("events").doc(ev.id).update({
