@@ -17,6 +17,25 @@ function config() {
   };
 }
 
+// 값이 잘못 들어갔을 때(다른 칸에 넣음, 주소를 통째로 넣음 등) 어느 변수인지 알려줍니다. 값 자체는 절대 담지 않습니다.
+function formatProblem(): string {
+  const bad: string[] = [];
+  if (!/^[0-9a-f]{32}$/i.test(process.env.R2_ACCOUNT_ID?.trim() || "")) bad.push("R2_ACCOUNT_ID(32자리 영숫자)");
+  if (!/^[0-9a-f]{32}$/i.test(process.env.R2_ACCESS_KEY_ID?.trim() || "")) bad.push("R2_ACCESS_KEY_ID(32자리 영숫자)");
+  if (!/^[0-9a-f]{64}$/i.test(process.env.R2_SECRET_ACCESS_KEY?.trim() || "")) bad.push("R2_SECRET_ACCESS_KEY(64자리 영숫자)");
+  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(process.env.R2_BUCKET?.trim() || "")) bad.push("R2_BUCKET(버킷 이름)");
+  return bad.length ? ` / 형식이 다른 환경변수: ${bad.join(", ")}` : "";
+}
+
+// 오류 문구에 키 값이 섞여 로그나 알림으로 나가지 않도록 가립니다.
+function redact(text: string): string {
+  let out = text;
+  for (const v of [process.env.R2_SECRET_ACCESS_KEY, process.env.R2_ACCESS_KEY_ID, process.env.R2_ACCOUNT_ID]) {
+    if (v?.trim()) out = out.split(v.trim()).join("***");
+  }
+  return out;
+}
+
 export function isR2Configured(): boolean {
   return config() !== null;
 }
@@ -37,14 +56,23 @@ export async function putToR2(key: string, data: Buffer, contentType: string, ti
   const c = config();
   if (!c) throw new Error("R2 환경변수 미설정");
   const url = c.baseUrl + key;
-  const res = await c.client.fetch(url, {
-    method: "PUT",
-    headers: { "Content-Type": contentType },
-    body: new Uint8Array(data),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) throw new Error(`R2 업로드 실패 ${res.status}: ${(await res.text()).slice(0, 120)}`);
-  return url;
+  let reason: string;
+  try {
+    const res = await c.client.fetch(url, {
+      method: "PUT",
+      headers: { "Content-Type": contentType },
+      body: new Uint8Array(data),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.ok) return url;
+    // S3 오류 XML에서 코드만 (예: AccessDenied, NoSuchBucket, SignatureDoesNotMatch)
+    const code = /<Code>([^<]*)<\/Code>/.exec(await res.text())?.[1] ?? "";
+    reason = `${res.status} ${code}`.trim();
+  } catch (e) {
+    const err = e as { message?: string; cause?: { code?: string } };
+    reason = [err.message, err.cause?.code].filter(Boolean).join(" ");
+  }
+  throw new Error(redact(`R2 업로드 실패: ${reason}`).slice(0, 120) + formatProblem());
 }
 
 export async function getFromR2(url: string, timeoutMs = 10_000): Promise<Response> {
