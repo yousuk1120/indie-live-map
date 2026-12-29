@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import OpenAI from "openai";
 import { buildEventExtractionPrompt, sanitizeParsedEvent } from "@/lib/ai-event-prompt";
 import { type ConcertRecord, normalizeDateString } from "@/lib/event-merge";
-import { persistPosterImage, isPersistedUrl, isBlobUrl, copyBlobPosterToR2, getLastPersistError } from "@/lib/poster";
+import { fetchPosterImage, persistPosterImage, isPersistedUrl, isBlobUrl, copyBlobPosterToR2, getLastPersistError } from "@/lib/poster";
 import { isR2Configured } from "@/lib/r2";
 import { kstToday } from "@/lib/events";
 import { fetchLatestPostsViaGraph } from "@/lib/instagram-graph";
@@ -51,6 +51,12 @@ async function copyBlobPosters(events: any[], FieldValue: any, deadline: number)
       continue;
     }
     failedInRow = 0;
+    // 첫 건은 다시 읽어 봅니다. 저장만 되고 읽기가 막힌 상태에서 주소를 바꾸면 화면의 포스터가 전부 깨지기 때문입니다.
+    if (copied === 0) {
+      const status = await fetchPosterImage(posterUrl, {}).then(async (r) => (r.ok && (await r.arrayBuffer()).byteLength > 0 ? "ok" : String(r.status)), () => "연결 실패");
+      if (status !== "ok") return { copied, blobReadable: true, storageError: `R2에 저장한 포스터를 다시 읽지 못함(${status})` };
+      console.log("[CRON] R2 읽기 확인 완료");
+    }
     try {
       // 그 사이 관리자가 수정한 공연은 덮어쓰지 않고 다음 실행으로 넘김
       await doc.ref.update({ posterUrl, updatedAt: FieldValue.serverTimestamp() }, { lastUpdateTime: doc.updateTime });
